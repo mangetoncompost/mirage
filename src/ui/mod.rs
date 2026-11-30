@@ -90,7 +90,7 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
         }
         let sel = view::sel();
         let feed_lines = render::feed_capacity(h, rows.len());
-        let now = chrono::Utc::now();
+        let now = std::time::SystemTime::now();
         let started = crate::STARTED.get().copied().unwrap_or(now);
 
         // Time-series sample for the history widgets: summed upload + summed
@@ -99,7 +99,7 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
         // set_rows above, and never touched from build_frame or the key thread.
         let total_up: u64 = rows.iter().map(|r| r.uploaded).sum();
         let row_peak: u64 = rows.iter().map(|r| r.up_speed as u64).max().unwrap_or(0);
-        let secs = (now - started).num_seconds().max(0);
+        let secs = crate::clock::secs_between(started, now) as i64;
         history::push_sample(secs, total_up, row_peak);
 
         // Resolve the open overlay and its data here, so build_frame stays a

@@ -65,7 +65,7 @@ impl EventKind {
 
 #[derive(Clone)]
 pub struct UiEvent {
-    pub at: chrono::DateTime<chrono::Utc>,
+    pub at: std::time::SystemTime,
     pub kind: EventKind,
     pub torrent: Box<str>,
     pub msg: Box<str>,
@@ -90,7 +90,7 @@ pub fn emit(kind: EventKind, torrent: &str, msg: impl Into<Box<str>>) {
     let strip = |s: &str| -> Box<str> { s.chars().filter(|c| !c.is_control()).collect() };
     let msg: Box<str> = msg.into();
     q.push_back(UiEvent {
-        at: chrono::Utc::now(),
+        at: std::time::SystemTime::now(),
         kind,
         torrent: strip(torrent),
         msg: strip(&msg),

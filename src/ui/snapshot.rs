@@ -136,8 +136,8 @@ pub struct ClientView {
 /// Everything render.rs needs for one frame. Pure data.
 pub struct Frame {
     pub client: Option<ClientView>,
-    pub started: chrono::DateTime<chrono::Utc>,
-    pub now: chrono::DateTime<chrono::Utc>,
+    pub started: std::time::SystemTime,
+    pub now: std::time::SystemTime,
     pub rows: Vec<TorrentView>,
     /// The torrent whose detail card is open, and whether it shows the wire.
     pub detail: Option<[u8; 20]>,

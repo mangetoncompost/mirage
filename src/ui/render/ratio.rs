@@ -10,7 +10,7 @@ pub(super) fn draw(p: &mut Painter, f: &Frame) {
     let c = p.c;
     let inner = p.inner;
 
-    let uptime = (f.now - f.started).num_seconds().max(0) as u64;
+    let uptime = crate::clock::secs_between(f.started, f.now);
     let total_up = f.rows.iter().map(|t| t.uploaded).sum::<u64>();
 
     if f.up_history.len() < 2 {

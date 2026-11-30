@@ -194,7 +194,7 @@ fn torrent_row(tv: &TorrentView, c: Caps, inner: usize, peak_speed: u64) -> Stri
 
 /// One event of the feed: time, glyph, torrent, message.
 fn event_row(ev: &UiEvent, c: Caps, inner: usize) -> String {
-    let ts = ev.at.format("%H:%M:%S").to_string();
+    let ts = crate::clock::hms(ev.at);
     let glyph = if c.utf8 {
         ev.kind.glyph()
     } else {

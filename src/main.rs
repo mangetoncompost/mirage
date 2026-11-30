@@ -17,6 +17,7 @@ use crate::ui::{EventKind, emit};
 mod announcer;
 mod bencode;
 mod cli;
+mod clock;
 mod config;
 mod control;
 mod directory;
@@ -30,7 +31,7 @@ mod ui;
 mod utils;
 
 /// When this session started.
-static STARTED: OnceLock<chrono::DateTime<chrono::Utc>> = OnceLock::new();
+static STARTED: OnceLock<std::time::SystemTime> = OnceLock::new();
 /// The live config: the Speeds tab edits it, announces read it lock-free.
 static CONFIG: LazyLock<ArcSwap<Config>> =
     LazyLock::new(|| ArcSwap::from_pointee(Config::default()));
@@ -79,7 +80,7 @@ async fn main() -> ExitCode {
         emit(EventKind::Error, "config", warning);
     }
     CONFIG.store(Arc::new(config.clone()));
-    let _ = STARTED.set(chrono::Utc::now());
+    let _ = STARTED.set(std::time::SystemTime::now());
 
     let all_imported = import_files(&run.files, &config.torrent_dir);
     if run.add_only {

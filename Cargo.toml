@@ -35,8 +35,6 @@ path = "src/main.rs"
 
 [dependencies]
 fastrand = "2.3"
-# UTC timestamps only: no time zone database, no locale.
-chrono = { version = "0.4.44", default-features = false, features = ["std", "now"] }
 # One thread drives everything: a handful of announces every few minutes
 # never needs a worker per core.
 tokio = { version = "1.50", features = ["rt", "macros", "time", "net", "signal", "sync"] }

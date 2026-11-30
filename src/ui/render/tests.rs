@@ -155,9 +155,9 @@ fn frame(term_h: u16) -> Frame {
         ),
     ];
     // A fixed instant and a fixed feed: the frame is the same on every run.
-    let now = chrono::DateTime::from_timestamp(1_764_504_000, 0).unwrap();
-    let event = |secs: i64, kind, torrent: &str, msg: &str| crate::ui::events::UiEvent {
-        at: now - chrono::Duration::seconds(secs),
+    let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_764_504_000);
+    let event = |secs: u64, kind, torrent: &str, msg: &str| crate::ui::events::UiEvent {
+        at: now - std::time::Duration::from_secs(secs),
         kind,
         torrent: torrent.into(),
         msg: msg.into(),
@@ -208,7 +208,7 @@ fn frame(term_h: u16) -> Frame {
                  &supportcrypto=1&event=started",
             ),
         }),
-        started: now - chrono::Duration::seconds(5000),
+        started: now - std::time::Duration::from_secs(5000),
         now,
         detail: Some([1; 20]),
         wire: false,

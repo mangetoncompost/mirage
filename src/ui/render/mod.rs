@@ -377,7 +377,7 @@ fn too_small(c: Caps, width: u16, term_h: usize) -> String {
 fn top_border(p: &mut Painter, f: &Frame) {
     let c = p.c;
     let spin = SPINNER[f.spinner % SPINNER.len()];
-    let uptime = fmt_hms((f.now - f.started).num_seconds().max(0) as u64);
+    let uptime = fmt_hms(crate::clock::secs_between(f.started, f.now));
     let title = " Mirage ";
     let mult = crate::torrent::speed_multiplier();
     let paused = crate::control::is_paused();

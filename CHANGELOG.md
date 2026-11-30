@@ -23,10 +23,14 @@
 - UDP announces resend a lost packet once, accept only the tracker's datagrams, work with IPv6 trackers, and send the raw peer id for client profiles that keep it URL-encoded
 - In non-interactive mode, an empty folder no longer exits: Mirage waits for torrents
 - Default log level is `info` (was `trace`)
-- Lighter: one thread drives the whole engine instead of one per core; `notify`, `once_cell`, `futures-util` and `sanitize-filename` are gone, `plist` is macOS-only, `xdg` Unix-only, and chrono no longer pulls a time zone database
+- Lighter: one thread drives the whole engine instead of one per core; `notify`, `once_cell`, `futures-util`, `sanitize-filename` and `chrono` (unmaintained since September 2026, replaced by a 40-line UTC clock) are gone, `plist` is macOS-only and `xdg` Unix-only
 - The macOS app is an AppleScript droplet, ad hoc signed
 - New app icon: an upload arrow before a desert sunset, mirrored under the horizon in heat-haze bands. It follows the macOS icon grid (it used to fill the whole canvas and looked bigger than its neighbours in the Dock) and is rendered at every size from `assets/icon.svg` by `scripts/make_icon.sh`
 - Minimum Rust version 1.89
+
+### Security
+
+- Dependencies updated within their semver bounds (and Rust 1.89): `cargo audit` reported 18 known vulnerabilities in the lock file, among them in `rustls` and `rustls-webpki` (the TLS of every HTTPS announce), `h2`, `url` and `tokio`; it now reports none
 
 ### Fixed
 

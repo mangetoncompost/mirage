@@ -112,7 +112,7 @@ async fn save_config() {
 /// put its path on the clipboard (OSC 52).
 async fn export() {
     let doc = crate::json_output::session_json(&registry::all());
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = crate::clock::compact(std::time::SystemTime::now());
     let file = crate::state::dir().join(format!("mirage-{stamp}.json"));
     let target = file.clone();
     let result = tokio::task::spawn_blocking(move || {

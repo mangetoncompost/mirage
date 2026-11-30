@@ -20,7 +20,7 @@ pub fn session_json(slots: &[Arc<Slot>]) -> String {
     let started = crate::STARTED
         .get()
         .copied()
-        .unwrap_or_else(chrono::Utc::now);
+        .unwrap_or_else(std::time::SystemTime::now);
     let client = crate::config::client()
         .map(|c| c.name.clone())
         .unwrap_or_default();
@@ -37,7 +37,7 @@ pub fn session_json(slots: &[Arc<Slot>]) -> String {
     format!(
         "{{\"started\":{},\"client\":{},\"min_upload_rate\":{},\"max_upload_rate\":{},\
          \"torrents\":[\n{}\n],\"total_uploaded\":{total}}}",
-        json_string(&started.to_rfc3339()),
+        json_string(&crate::clock::rfc3339(started)),
         json_string(&client),
         cfg.min_upload_rate,
         cfg.max_upload_rate,
