@@ -51,23 +51,31 @@ impl Version {
     }
 }
 
-/// Detect the installed Transmission version on macOS, or None if absent/unparseable.
+/// The installed Transmission's version, or None when absent or unreadable.
+pub fn detect_installed() -> Option<Version> {
+    bundle_version().as_deref().and_then(parse_version)
+}
+
+/// The version string of the macOS app bundle. `plist` reads both binary and
+/// XML property lists.
 #[cfg(target_os = "macos")]
-pub fn detect_macos() -> Option<Version> {
+fn bundle_version() -> Option<String> {
     let path = std::path::Path::new(MAC_PLIST);
     if !path.exists() {
         return None;
     }
-    // plist::Value::from_file handles BOTH binary and XML plists.
     let value = plist::Value::from_file(path).ok()?;
     let dict = value.as_dictionary()?;
-    let raw = dict.get("CFBundleShortVersionString")?.as_string()?;
-    parse_version(raw)
+    Some(
+        dict.get("CFBundleShortVersionString")?
+            .as_string()?
+            .to_string(),
+    )
 }
 
 /// Elsewhere there is no app bundle to read: the built-in profile applies.
 #[cfg(not(target_os = "macos"))]
-pub fn detect_macos() -> Option<Version> {
+fn bundle_version() -> Option<String> {
     None
 }
 
@@ -89,7 +97,7 @@ pub fn parse_version(raw: &str) -> Option<Version> {
 
 /// Resolve to a concrete version: detected, else logged fallback.
 pub fn resolve_version() -> Version {
-    match detect_macos() {
+    match detect_installed() {
         Some(v) => {
             info!("client=auto: detected Transmission {}", v.full_string());
             v
