@@ -100,3 +100,38 @@ pub(super) fn fmt_mmss(secs: u64) -> String {
         format!("{m:02}:{s:02}")
     }
 }
+
+/// Split text into lines of at most `width` cells, breaking after a `&` (a
+/// URL query's parameters) when one is in reach, mid-word only when a word is
+/// longer than a line. Nothing is lost: the lines joined are the text.
+pub(super) fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for part in text.split_inclusive('&') {
+        if !current.is_empty() && dwidth(&current) + dwidth(part) > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        current.push_str(part);
+        while dwidth(&current) > width {
+            let mut head = String::new();
+            let mut used = 0;
+            let mut rest = current.chars().peekable();
+            while let Some(&ch) = rest.peek() {
+                let w = cell_width(ch);
+                if used + w > width && !head.is_empty() {
+                    break;
+                }
+                head.push(ch);
+                used += w;
+                rest.next();
+            }
+            current = rest.collect();
+            lines.push(head);
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}

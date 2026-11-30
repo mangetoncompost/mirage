@@ -2,8 +2,7 @@
 //! every kind of terminal, which must fill the window exactly.
 
 use super::ratio::graph_eighths;
-use super::settings::wrap_query;
-use super::text::{cell_width, clamp_visible, dwidth, truncate};
+use super::text::{cell_width, clamp_visible, dwidth, truncate, wrap_text};
 use super::torrents::{dash_rows, feed_capacity};
 use super::widgets::meter_bar;
 use super::*;
@@ -339,13 +338,39 @@ fn every_view_fits_the_terminal() {
 #[test]
 fn queries_wrap_between_parameters() {
     let q = "GET /announce?info_hash=…&peer_id=-TR4140-abcdefghijkl&port=51413&uploaded=…";
-    let lines = wrap_query(q, 40);
+    let lines = wrap_text(q, 40);
     assert_eq!(lines.concat(), q, "nothing lost");
     assert!(lines.iter().all(|l| dwidth(l) <= 40), "{lines:?}");
     assert_eq!(lines[0], "GET /announce?info_hash=…&");
     // A parameter longer than a line is cut where it must.
-    let long = wrap_query(&"x".repeat(25), 10);
+    let long = wrap_text(&"x".repeat(25), 10);
     assert_eq!(long, vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]);
+}
+
+#[test]
+fn the_wire_view_shows_the_whole_exchange() {
+    // A real announce, longer than any row: once wrapped, every character
+    // must still be on screen (the old wrap lost a few at each cut).
+    let req = "http://127.0.0.1:18081/announce?info_hash=%7B%3A%3EO%0F%F3%87%83%26%B9Q\
+               %E9%F4%07%CEM%3Bd%BCL&peer_id=-TR4140-g3rv0j9ic7zr&port=51413&uploaded=0\
+               &downloaded=788529152&left=0&numwant=80&key=9D80D48C&compact=1\
+               &supportcrypto=1&event=started";
+    let resp = "d8:completei810e10:incompletei26e8:intervali1800e5:peers0:e";
+    let mut f = frame(28);
+    f.wire = true;
+    f.rows[0].last_wire = Some(crate::torrent::WireCapture {
+        proto: "HTTP",
+        req: req.into(),
+        status: "HTTP 200".into(),
+        resp: resp.into(),
+    });
+    for (w, h) in [(80, 24), (92, 28), (140, 40)] {
+        f.term_h = h;
+        let out = build_frame_with(CAPS[0], &f, w, View::Torrents, 0, Overlay::Detail);
+        let text: String = screen(&out).concat().replace([' ', '│'], "");
+        assert!(text.contains(req), "request cut at {w}x{h}:\n{text}");
+        assert!(text.contains(resp), "response cut at {w}x{h}");
+    }
 }
 
 #[test]

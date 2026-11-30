@@ -1,7 +1,7 @@
 //! The Settings tab: the emulated client, the network, the config file.
 
 use super::Painter;
-use super::text::dwidth;
+use super::text::wrap_text;
 use crate::ui::snapshot::Frame;
 
 // ---- [4] settings : emulated client, network, config file --------------------
@@ -20,7 +20,7 @@ pub(super) fn draw(p: &mut Painter, f: &Frame) {
             // The announce exactly as sent, torrent-specific values as `…`,
             // wrapped between parameters.
             let get = format!("GET /announce{}", cl.sample_query);
-            for text in wrap_query(&get, inner.saturating_sub(4).max(10)) {
+            for text in wrap_text(&get, inner.saturating_sub(4).max(10)) {
                 p.line(&format!("{d} {text}{r}", d = c.dim(), r = c.reset()));
             }
         }
@@ -46,29 +46,6 @@ pub(super) fn draw(p: &mut Painter, f: &Frame) {
         d = c.dim(),
         r = c.reset()
     ));
-}
-
-/// Split a URL query into lines of at most `width` cells, breaking after a
-/// `&` when one is in reach, mid-parameter only when a parameter is longer
-/// than a line.
-pub(super) fn wrap_query(query: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for part in query.split_inclusive('&') {
-        if !current.is_empty() && dwidth(&current) + dwidth(part) > width {
-            lines.push(std::mem::take(&mut current));
-        }
-        current.push_str(part);
-        while dwidth(&current) > width {
-            let head: String = current.chars().take(width).collect();
-            current = current.chars().skip(width).collect();
-            lines.push(head);
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 /// A path with the home directory shown as `~`.

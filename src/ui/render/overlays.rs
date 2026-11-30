@@ -2,7 +2,7 @@
 //! confirmation, the plausibility linter.
 
 use super::Painter;
-use super::text::{clamp_visible, dwidth, fmt_mmss, truncate};
+use super::text::{clamp_visible, dwidth, fmt_mmss, truncate, wrap_text};
 use super::torrents::MAX_VISIBLE_ROWS;
 use crate::ui::snapshot::Frame;
 
@@ -159,9 +159,9 @@ pub(super) fn plausibility(p: &mut Painter, f: &Frame) {
 }
 
 // ---- [detail] per-torrent detail card overlay ------------------------
+/// One torrent's card: its facts (`i`), or its last announce exchange (`w`).
 pub(super) fn detail(p: &mut Painter, f: &Frame) {
     let c = p.c;
-    let inner = p.inner;
 
     let hash = f.detail;
     let tv = hash.and_then(|h| f.rows.iter().find(|r| r.info_hash == h));
@@ -219,86 +219,35 @@ pub(super) fn detail(p: &mut Painter, f: &Frame) {
                         let prog_str = format!("{}%", tv.dl_percent);
                         p.kv("progress", &prog_str, &c.warn());
                     }
-                    for url in tv.urls.iter() {
-                        let u = truncate(url, inner.saturating_sub(20), c.utf8);
-                        p.line(&format!("{d}  {u}{r}", d = c.dim(), r = c.reset()));
-                    }
+                    let width = p.value_width();
+                    let urls: Vec<String> =
+                        tv.urls.iter().map(|u| truncate(u, width, c.utf8)).collect();
+                    p.kv_lines("trackers", &urls, &c.dim());
                 }
-                _ => {
-                    match &tv.last_wire {
-                        None => {
-                            let msg = " no announce recorded yet";
-                            p.line(&format!("{d}{msg}{r}", d = c.dim(), r = c.reset()));
-                        }
-                        Some(w) => {
-                            // key column width (label + " : " + padding = 12 chars)
-                            const KEY_W: usize = 12;
-                            let val_w = inner.saturating_sub(KEY_W).max(1);
-
-                            p.kv("proto", w.proto, &c.dim());
-
-                            // Wrap req over multiple lines.
-                            let req_chars: Vec<char> = w.req.chars().collect();
-                            let mut start = 0;
-                            let mut first = true;
-                            while start < req_chars.len() || first {
-                                let end = (start + val_w).min(req_chars.len());
-                                let chunk: String = req_chars[start..end].iter().collect();
-                                if first {
-                                    p.kv("req", &chunk, &c.dim());
-                                    first = false;
-                                } else {
-                                    let pad = " ".repeat(KEY_W);
-                                    p.line(&format!(
-                                        "{d}{pad}{chunk}{r}",
-                                        d = c.dim(),
-                                        r = c.reset()
-                                    ));
-                                }
-                                if end == req_chars.len() {
-                                    break;
-                                }
-                                start = end;
-                            }
-
-                            let status_col = if w.status.starts_with("HTTP 2") || w.status == "OK" {
-                                c.ok()
-                            } else {
-                                c.err()
-                            };
-                            p.kv("status", &w.status, &status_col);
-
-                            // Wrap resp over multiple lines.
-                            let resp_str = if w.resp.is_empty() {
-                                "(empty)"
-                            } else {
-                                &w.resp
-                            };
-                            let resp_chars: Vec<char> = resp_str.chars().collect();
-                            let mut start = 0;
-                            let mut first = true;
-                            while start < resp_chars.len() || first {
-                                let end = (start + val_w).min(resp_chars.len());
-                                let chunk: String = resp_chars[start..end].iter().collect();
-                                if first {
-                                    p.kv("resp", &chunk, &c.dim());
-                                    first = false;
-                                } else {
-                                    let pad = " ".repeat(KEY_W);
-                                    p.line(&format!(
-                                        "{d}{pad}{chunk}{r}",
-                                        d = c.dim(),
-                                        r = c.reset()
-                                    ));
-                                }
-                                if end == resp_chars.len() {
-                                    break;
-                                }
-                                start = end;
-                            }
-                        }
+                _ => match &tv.last_wire {
+                    None => {
+                        let msg = " no announce recorded yet";
+                        p.line(&format!("{d}{msg}{r}", d = c.dim(), r = c.reset()));
                     }
-                }
+                    Some(w) => {
+                        // The exchange in full, wrapped under the value column.
+                        let width = p.value_width();
+                        p.kv("proto", w.proto, &c.dim());
+                        p.kv_lines("req", &wrap_text(&w.req, width), &c.dim());
+                        let status_col = if w.status.starts_with("HTTP 2") || w.status == "OK" {
+                            c.ok()
+                        } else {
+                            c.err()
+                        };
+                        p.kv("status", &w.status, &status_col);
+                        let resp = if w.resp.is_empty() {
+                            "(empty)"
+                        } else {
+                            &w.resp
+                        };
+                        p.kv_lines("resp", &wrap_text(resp, width), &c.dim());
+                    }
+                },
             }
             // Navigation hint - always visible at the bottom of the card.
             p.line(&format!(

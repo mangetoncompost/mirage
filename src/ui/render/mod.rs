@@ -236,6 +236,18 @@ impl Painter {
         ));
     }
 
+    /// A key with a value on several rows, each aligned under the first.
+    fn kv_lines(&mut self, key: &str, lines: &[String], col: &str) {
+        for (i, line) in lines.iter().enumerate() {
+            self.kv(if i == 0 { key } else { "" }, line, col);
+        }
+    }
+
+    /// Cells left for a `kv` value: the row minus the key column.
+    fn value_width(&self) -> usize {
+        self.inner.saturating_sub(2 + 16).max(10)
+    }
+
     /// A horizontal border from `left` to `right`, with an optional label. A
     /// label may carry colors: it is measured and cut by visible cells, so a
     /// long torrent name never pushes the border out and an escape is never
@@ -248,6 +260,9 @@ impl Painter {
                 s.push_str(self.g.h);
                 s.push(' ');
                 s.push_str(&lbl);
+                // The label's own colors end with a reset: back to the
+                // rule's gray for the rest of it.
+                s.push_str(&self.c.dim());
                 s.push(' ');
                 for _ in 0..self.inner.saturating_sub(lbl_w + 3) {
                     s.push_str(self.g.h);
