@@ -1,25 +1,112 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Mirage: an upload arrow before a desert sunset, and their reflection
+       under the horizon, flattened and broken into heat-haze bands like a real
+       mirage: the upload is an illusion. Laid out on the macOS icon grid (an
+       824 px tile centered on 1024, with a soft shadow), drawn from geometry
+       only (no font), so every SVG renderer gives the same image. -->
   <defs>
-    <radialGradient id="bg" cx="50%" cy="42%" r="72%">
-      <stop offset="0%" stop-color="#0d1117"/>
-      <stop offset="100%" stop-color="#060a0f"/>
+    <linearGradient id="night" x1="0" y1="100" x2="0" y2="600" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#070d2b"/>
+      <stop offset="1" stop-color="#2a1f63"/>
+    </linearGradient>
+    <radialGradient id="dusk" cx="512" cy="600" r="470" gradientTransform="translate(0 600) scale(1 0.78) translate(0 -600)" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff7d5c" stop-opacity="0.85"/>
+      <stop offset="0.35" stop-color="#b13f7a" stop-opacity="0.55"/>
+      <stop offset="0.75" stop-color="#4a2a7a" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#4a2a7a" stop-opacity="0"/>
     </radialGradient>
-    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="9" result="b"/>
+    <linearGradient id="ground" x1="0" y1="600" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a1538"/>
+      <stop offset="1" stop-color="#0a0817"/>
+    </linearGradient>
+    <radialGradient id="sunfill" cx="512" cy="600" r="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffe08a"/>
+      <stop offset="0.7" stop-color="#ffa45e"/>
+      <stop offset="1" stop-color="#ff7657"/>
+    </radialGradient>
+    <linearGradient id="horizon" x1="130" y1="0" x2="894" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffe2b0" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#ffe2b0"/>
+      <stop offset="1" stop-color="#ffe2b0" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0" y1="214" x2="0" y2="590" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b8f3ff"/>
+      <stop offset="0.55" stop-color="#5cc8ff"/>
+      <stop offset="1" stop-color="#2f8cff"/>
+    </linearGradient>
+    <linearGradient id="fade" x1="0" y1="606" x2="0" y2="830" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.05"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+    <clipPath id="sky">
+      <rect x="100" y="100" width="824" height="500"/>
+    </clipPath>
+    <!-- heat haze: bands thinning away from the horizon -->
+    <mask id="haze" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <g fill="url(#fade)">
+        <rect x="0" y="608" width="1024" height="26"/>
+        <rect x="0" y="644" width="1024" height="22"/>
+        <rect x="0" y="676" width="1024" height="19"/>
+        <rect x="0" y="705" width="1024" height="16"/>
+        <rect x="0" y="731" width="1024" height="13"/>
+        <rect x="0" y="754" width="1024" height="10"/>
+        <rect x="0" y="774" width="1024" height="8"/>
+        <rect x="0" y="791" width="1024" height="6"/>
+        <rect x="0" y="806" width="1024" height="4"/>
+      </g>
+    </mask>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.45"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="14" result="b"/>
       <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
+    <path id="up" d="M512 214 L688 398 L584 398 L584 574 Q584 590 568 590 L456 590 Q440 590 440 574 L440 398 L336 398 Z"/>
+    <!-- everything above the horizon that the mirage reflects -->
+    <g id="scene">
+      <circle cx="512" cy="600" r="196" fill="url(#sunfill)" clip-path="url(#sky)"/>
+      <use xlink:href="#up" fill="url(#arrow)" stroke="url(#arrow)" stroke-width="10" stroke-linejoin="round"/>
+    </g>
   </defs>
 
-  <!-- rounded tile -->
-  <rect width="512" height="512" rx="112" ry="112" fill="url(#bg)"/>
-  <rect x="2" y="2" width="508" height="508" rx="110" ry="110"
-    fill="none" stroke="#4ec9ff" stroke-width="2" opacity="0.14"/>
-
-  <!-- terminal prompt ">_" drawn as vector geometry (no font dependency, so it
-       rasterizes identically with sips/iconutil and in any SVG renderer) -->
-  <g filter="url(#glow)">
-    <polyline points="150,168 268,256 150,344" fill="none" stroke="#4ec9ff"
-      stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
-    <rect x="286" y="322" width="148" height="40" rx="20" fill="#4ec9ff"/>
+  <g filter="url(#shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ground)"/>
   </g>
+
+  <g clip-path="url(#tile)">
+    <!-- sky: night above, dusk glowing from the horizon -->
+    <rect x="100" y="100" width="824" height="500" fill="url(#night)"/>
+    <rect x="100" y="100" width="824" height="500" fill="url(#dusk)"/>
+    <!-- a few stars -->
+    <g fill="#ffffff">
+      <circle cx="238" cy="236" r="5" opacity="0.85"/>
+      <circle cx="318" cy="168" r="3" opacity="0.6"/>
+      <circle cx="198" cy="352" r="3" opacity="0.45"/>
+      <circle cx="782" cy="214" r="4.5" opacity="0.8"/>
+      <circle cx="852" cy="318" r="3" opacity="0.5"/>
+      <circle cx="702" cy="150" r="2.5" opacity="0.55"/>
+    </g>
+    <!-- the mirage: the scene mirrored under the horizon, flattened, in bands -->
+    <g mask="url(#haze)" opacity="0.9">
+      <use xlink:href="#scene" transform="translate(0 600) scale(1 -0.58) translate(0 -600)"/>
+    </g>
+    <!-- the scene itself, the arrow glowing -->
+    <circle cx="512" cy="600" r="196" fill="url(#sunfill)" clip-path="url(#sky)"/>
+    <!-- horizon -->
+    <rect x="130" y="597" width="764" height="6" rx="3" fill="url(#horizon)"/>
+  </g>
+  <g filter="url(#glow)">
+    <use xlink:href="#up" fill="url(#arrow)" stroke="url(#arrow)" stroke-width="10" stroke-linejoin="round"/>
+  </g>
+
+  <!-- a hairline edge, so the tile holds on dark and light Docks -->
+  <rect x="101" y="101" width="822" height="822" rx="184" fill="none"
+    stroke="#ffffff" stroke-opacity="0.1" stroke-width="2"/>
 </svg>
