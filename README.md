@@ -37,8 +37,8 @@ torrent file. The only network traffic it generates is tracker announces.
 - Adding torrents is a drop: onto the dashboard window, onto the macOS app, into
   the torrent folder, or on the command line (`mirage *.torrent`), even while
   Mirage runs
-- Live 10-tab dashboard with a plausibility linter, command palette, and ratio
-  graph
+- Live dashboard in four tabs (torrents, speeds, ratio graph, settings), with a
+  detail card per torrent and a plausibility linter
 - Atomic state persistence: download progress survives restarts
 - Robust by construction: no lock is ever held across network I/O, failing
   trackers back off, one Mirage at a time, tested end to end
@@ -388,9 +388,9 @@ dashboard feed; if the file that loaded it goes, the duplicate takes over.
 
 When stdout is an interactive terminal and `MIRAGE_NO_UI` is not set, Mirage
 enters the alternate screen and displays a full-screen dashboard redrawn
-approximately 2.5 times per second. The dashboard is composed of ten tabs
-navigated by number keys 1-9 and 0 (the ratio graph), the Left/Right arrow
-keys, or `h`/`l`.
+approximately 2.5 times per second. It has four tabs, selected with the keys
+1 to 4, the Left/Right arrow keys, or `h`/`l`. The top border shows the upload
+multiplier, the uptime, and `PAUSED` in red while uploads are paused.
 
 The dashboard captures key input in raw mode with bracketed paste on: a paste
 arrives whole instead of as a stream of keys that would fire commands. A
@@ -399,97 +399,65 @@ dropping `.torrent` files onto the dashboard adds them.
 
 SIGWINCH (window resize) triggers an immediate repaint. SIGCONT (resume after
 Ctrl+Z suspend) re-enters the alternate screen and raw mode that the shell may
-have dropped.
+have dropped. Every view fits the window: a list too long for it ends with
+`(+N more)`.
 
 ### Tabs
 
-**1 dash** - The main overview. Shows the emulated client identity (name,
-peer_id, key), a table of all loaded torrents, and a scrolling feed of recent
-events (connects, announces, upload ticks, watcher events, errors).
+**1 torrents** - The emulated client's identity, a table of all loaded
+torrents, and a feed of recent events (announces, upload credited, torrents
+added and removed, errors). The table's columns are the torrent's name,
+seeders (S), leechers (L), upload speed, total uploaded, time to the next
+announce, and a bar: the download progress while the simulated download runs
+(the speed column then shows `DL NN%`), else the upload speed against the
+session's fastest torrent.
 
-The torrent table columns are: torrent name, seeders (S), leechers (L), current
-upload speed, total uploaded, and a countdown to the next announce paired with a
-progress bar. During the download phase, the progress bar shows download
-completion percentage instead of the announce countdown, and the speed column
-shows `DL NN%`.
+**2 speeds** - The upload and download bands, the multiplier and numwant,
+edited live: Up/Down picks a row, `+`/`-` doubles or halves it (numwant steps
+by 10). `s` on the Settings tab saves them.
 
-**2 tor** - Full torrent list with state (downloading/seeding/error), seeder and
-leecher counts, and total uploaded per torrent.
+**3 ratio** - The cumulative upload of the session as a graph, a summary
+(uptime, total uploaded, peak speed), and the time to the next ratio milestone
+at the average credited rate.
 
-**3 trk** - Per-torrent tracker host with current seeder and leecher counts.
-Press `g` to toggle a by-tracker rollup: one row per host with the torrent
-count, summed upload, summed speed, summed seeders/leechers, and error count,
-sorted by upload. Press `g` again to return to the per-torrent view.
+**4 settings** - The emulated client (name, peer_id, User-Agent, key, and the
+`GET /announce?...` query exactly as sent, torrent-specific values shown as
+`…`), the network (port, torrent folder, stats file), and the config file in
+use. `k` builds a new client key and peer id; `s` saves the config.
 
-**4 spd** - Upload and download speed band editor, multiplier, and numwant. Use
-Up/Down to move between the six settings rows and +/- to double or halve values.
-numwant steps by 10.
-
-**5 cli** - Client identity: name, peer_id, User-Agent, and key. Shows the
-`GET /announce?...` query exactly as sent (torrent-specific values shown as
-`…`). The `k` key regenerates the client (new key, new peer_id).
-
-**6 sch** - Seed mode and global pause state.
-
-**7 net** - Network settings: port, numwant, torrent directory, PID file status.
-
-**8 log** - The in-process event ring (same events as the dashboard feed, kept
-for up to 50 entries).
-
-**9 cfg** - Mirror of the active `config.toml` values. The `s` key saves the
-current config to disk.
-
-**0 rto** - Cumulative upload graph over the session, a summary line (uptime,
-total uploaded, peak speed), and an ETA to the next ratio milestone projected
-from the average credited rate (hidden until there is enough history).
-
-The per-torrent detail card (Enter on a list row) has two sub-tabs: `i` info
-(name, totals, trackers, state) and `w` wire (the last announce exchange: the
-request URL or summary, the response status, and the response body).
-
-Press `!` from any tab to open the plausibility linter: a read-only card that
-flags settings a private tracker might find implausible (upload far past the
-torrent size, near-line-speed upload to an almost empty swarm). Press `!` or
-`Esc` to close.
+Enter on a torrent opens its detail card: `i` shows its facts (totals,
+trackers, state, time to the next announce and why), `w` the last announce
+exchange (the request, the response status and body). Press `!` from any tab
+for the plausibility linter: a read-only card that flags settings a private
+tracker might find implausible (upload far past the torrent size,
+near-line-speed upload to an almost empty swarm). `?` shows every key.
 
 ### Keys
 
-Navigation:
-
 | Key | Action |
 |-----|--------|
-| 1-9, 0 | Jump to tab (0 = ratio graph) |
+| 1 2 3 4 | Torrents, Speeds, Ratio, Settings tab |
 | Left, Right or h, l | Previous / next tab |
-| Up, Down or k, j | Select row on list and Speeds tabs |
-| Up, Down | Walk the upload multiplier on non-list tabs |
-| Enter | Open the detail card for the selected torrent |
-| Esc | Back to Dashboard, or close the open overlay |
-| ? | Toggle the help overlay |
-| ! | Toggle the plausibility linter overlay |
-| : | Open the command palette (fuzzy-search all actions) |
+| Up, Down or k, j | Select a torrent (Torrents) or a setting (Speeds) |
+| Up, Down | Walk the upload multiplier (Ratio, Settings) |
+| Enter | Detail card of the selected torrent (`i` info, `w` wire) |
+| f | Announce the selected or marked torrents now |
+| x | Remove the selected or marked torrents, after `y` (`Esc` cancels) |
+| Space | Mark the selected torrent; `a` marks all, `A` none |
+| + or =, - or _ | Speeds tab: double / halve the selected setting; elsewhere: the multiplier |
+| p / r | Pause or resume all uploads |
+| k | Settings tab: new client key and peer id |
+| s | Settings tab: save config.toml |
+| e | Export the session to JSON (path copied to the clipboard) |
+| ! | Plausibility linter |
+| ? | Help |
+| Esc | Close the open card, or back to the Torrents tab |
+| q or Ctrl+C | Quit (announces stopped for all torrents, saves state) |
 
-Actions:
-
-| Key | Action |
-|-----|--------|
-| f | Force-announce the selected torrent (resets its countdown) |
-| x | Remove the selected/marked torrent(s); asks `y`/`Esc` to confirm (announces Stopped) |
-| p | Toggle global pause (all upload stops) |
-| r | Resume (clear global pause) |
-| Space | Toggle the multi-select mark on the selected row |
-| a / A | Mark all visible rows / clear all marks |
-| e | Export the session snapshot to JSON (and the clipboard) |
-| g | On Trackers tab: toggle per-torrent / by-tracker view |
-| i / w | In the detail card: info / wire sub-tab |
-| + or = | On Speeds tab: double the selected rate; elsewhere: increase multiplier |
-| - or _ | On Speeds tab: halve the selected rate; elsewhere: decrease multiplier |
-| k | On Client tab: re-init the emulated client (new key) |
-| s | On Config tab: save config.toml |
-| q or Ctrl+C | Quit (announces Stopped for all torrents, saves state) |
-
-Force-announce (`f`) works on both seeding and downloading torrents. It resets
-`last_announce` far enough back that the scheduler's download-tick gate fires on
-the next wake.
+Removing a torrent moves its `.torrent` file to `removed/` inside the torrent
+folder (the folder scan does not look there), then announces stopped. It no
+longer comes back at the next launch; move the file back to resume it where it
+left off.
 
 Rows stay complete and selectable while their torrent announces: the
 dashboard never waits on the network.
@@ -515,10 +483,10 @@ over the target, and it only happens when something changed. Mirage reads this
 file at startup and applies matching entries to loaded torrents, so a torrent
 that was 40% downloaded at last run continues from 40% rather than restarting.
 
-The file keeps every torrent seen, so a torrent whose file is removed and later
-put back resumes too. Removing a torrent from the dashboard (`x`) forgets it. A
-corrupt state file is set aside as `state.json.corrupt` (reported in the feed)
-and downloads restart from zero.
+The file keeps every torrent seen, so a torrent whose file is removed (or
+moved to `removed/` from the dashboard) and later put back resumes where it
+left off. A corrupt state file is set aside as `state.json.corrupt` (reported
+in the feed) and downloads restart from zero.
 
 The single-instance lock (`mirage.lock`) lives in the same directory. The
 operating system releases it when Mirage exits, however it exits.
@@ -575,11 +543,12 @@ The test suite has three layers:
   tracker, the folder scan (half-copied files, duplicates, the Trash),
   imports, config parsing, state persistence, the command line and dropped
   paths.
-- Render tests: every tab under every overlay, at five window sizes and on
+- Render tests: every tab under every card, at five window sizes and on
   four kinds of terminal (colour or not, UTF-8 or ASCII), must fill the window
   exactly, so no layout can push the frame off screen.
   `MIRAGE_DUMP_DIR=/tmp/views cargo test dump_views -- --ignored` writes them
-  all as text, to review a layout by eye.
+  all, as text to review a layout by eye and as raw ANSI to compare two
+  versions byte for byte.
 - End-to-end tests (`tests/e2e.rs`): the real binary, in a throwaway home,
   against a tracker on loopback: `started` then `stopped` with a stable key and
   peer id, no passkey in the logs or the stats file, a second launch handing its
@@ -615,8 +584,17 @@ src/
   ui/
     mod.rs             TUI entry point, render loop, SIGWINCH/SIGCONT handling
     draw.rs            Terminal I/O: alternate screen, raw mode, paint, OSC-52 clipboard
-    render.rs          Frame builder: all ten tab views, overlays, ANSI output
-    overlay.rs         Help, command palette, detail card, confirm-remove state
+    render/            Frame builder, around a Painter that owns the box:
+      mod.rs           Frame assembly: borders, tab strip, footer
+      torrents.rs      Torrents tab
+      speeds.rs        Speeds tab
+      ratio.rs         Ratio tab
+      settings.rs      Settings tab
+      overlays.rs      Help, detail card, remove confirmation, linter
+      text.rs          Measuring and cutting text by terminal cells
+      widgets.rs       Progress and speed bars
+      tests.rs         Every tab on every kind of terminal
+    overlay.rs         Which card is open (help, detail, confirmation, linter)
     snapshot.rs        State snapshots for the renderer
     history.rs         Time-series ring buffer for the ratio graph and speed meter
     events.rs          In-process event ring buffer

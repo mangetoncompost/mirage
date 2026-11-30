@@ -7,10 +7,14 @@
 - Torrents are added by dropping them: onto the dashboard window (bracketed paste turns the dropped paths into an import), onto the macOS app icon or with Open With in Finder, or on the command line (`mirage file.torrent ...`, `mirage --add file.torrent` to only copy). Files are checked before they land in the folder and never overwrite an existing one
 - Single instance: a second launch with torrent files hands them to the running Mirage and exits; without files it exits with an error. Two instances used to announce the same torrents under two peer ids
 - Config problems (bad value, unknown key such as `torrent-dir`, unreadable file) are reported in the feed and the logs; the other keys still apply
-- Test suite: render tests of every tab and overlay at five sizes on four kinds of terminal, end-to-end tests of the real binary against a local tracker, and `TorrentDeTestPourMirage` fixtures checked against hashes computed by Python's hashlib
+- Test suite: render tests of every tab and card at five sizes on four kinds of terminal, end-to-end tests of the real binary against a local tracker, a keymap test, and `TorrentDeTestPourMirage` fixtures checked against hashes computed by Python's hashlib
+- `PAUSED` shows in the top border while uploads are paused
 
 ### Changed
 
+- The dashboard has four tabs instead of ten: Torrents, Speeds, Ratio and Settings (keys 1 to 4). The Torrents (`2 tor`) and Logs (`8 log`) tabs repeated the torrent list and the event feed; Client, Network and Config are merged into Settings; the Schedule tab's countdown is in the torrent list and its reason in the detail card; the Trackers tab's list is in the detail card. The command palette is gone: every command has a key
+- Removing a torrent (`x`) moves its file to `removed/` in the torrent folder, so it no longer comes back (and downloads again from zero) at the next launch; moving the file back resumes it
+- The renderer is split into one module per tab and card around a `Painter` that owns the box's geometry; every frame was checked byte for byte against the previous code
 - Announces no longer hold any lock across network I/O: each round freezes what it declares, talks to the trackers unlocked, then applies the answers. Rows never show `(announcing...)` any more, and removing or forcing a torrent never waits on a tracker
 - Rounds run in their own tasks, at most 8 at once, so a slow tracker never delays another torrent; a forced announce (`f`) and a new torrent are announced at once instead of after the scheduler's current sleep
 - The folder is read every two seconds instead of watched through file system events: files moved to the Trash are stopped, half-copied files load once complete, network shares work, and an unreadable folder stops nothing
