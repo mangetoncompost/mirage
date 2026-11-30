@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.4.0 - 2026-11-30
 
 ### Added
 
@@ -9,6 +9,7 @@
 - Config problems (bad value, unknown key such as `torrent-dir`, unreadable file) are reported in the feed and the logs; the other keys still apply
 - Test suite: render tests of every tab and card at five sizes on four kinds of terminal, end-to-end tests of the real binary against a local tracker, a keymap test, and `TorrentDeTestPourMirage` fixtures checked against hashes computed by Python's hashlib
 - `PAUSED` shows in the top border while uploads are paused
+- `torrent_dir` and `output_stats` accept `~/` for the home directory
 
 ### Changed
 
@@ -25,6 +26,7 @@
 - Default log level is `info` (was `trace`)
 - Lighter: one thread drives the whole engine instead of one per core; `notify`, `once_cell`, `futures-util`, `sanitize-filename` and `chrono` (unmaintained since September 2026, replaced by a 40-line UTC clock) are gone, `plist` is macOS-only and `xdg` Unix-only
 - The macOS app is an AppleScript droplet, ad hoc signed
+- The README is a short guide (install, use, what trackers see, configuration), its example config checked by a test; the demo GIF is re-recorded by a self-contained `demo.tape` that runs Mirage in a throwaway home against a stand-in tracker
 - New app icon: an upload arrow before a desert sunset, mirrored under the horizon in heat-haze bands. It follows the macOS icon grid (it used to fill the whole canvas and looked bigger than its neighbours in the Dock) and is rendered at every size from `assets/icon.svg` by `scripts/make_icon.sh`
 - Minimum Rust version 1.89
 
@@ -47,6 +49,7 @@
 - Torrent names with quotes or backslashes produced invalid JSON in the stats file and exports
 - The command palette and the ratio tab drew more rows than the window has, pushing the frame off screen; the ratio graph lost its last column; long names pushed the detail card's border out; the Torrents tab ran names into the state column; symbols such as `✓ ★ ❯ ⏎` were measured two cells wide, misaligning borders
 - A deflate-compressed tracker answer could not be read (the emulated client advertises deflate)
+- The detail card's wire view lost a few characters of the request at each line break, and misaligned its continuation lines; the rule after a colored title turned white
 
 ## v1.3.4 - 2026-05-31
 

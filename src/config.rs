@@ -166,13 +166,13 @@ impl Config {
             cfg.numwant = Some(v);
         }
         if let Some(v) = r.string("torrent_dir") {
-            cfg.torrent_dir = base.join(v);
+            cfg.torrent_dir = resolve_path(base, &v);
         }
         if let Some(v) = r.boolean("use_pid_file") {
             cfg.use_pid_file = v;
         }
         if let Some(v) = r.string("output_stats") {
-            cfg.output_stats = Some(base.join(v));
+            cfg.output_stats = Some(resolve_path(base, &v));
         }
         if let Some(v) = r.boolean("notify_milestones") {
             cfg.notify_milestones = v;
@@ -241,6 +241,20 @@ impl Config {
             t.insert("per_leecher_kib_s".into(), Value::Integer(k.into()));
         }
         t.to_string()
+    }
+}
+
+/// A path from the config: `~/` is the home directory, a relative path is
+/// relative to the config's directory (never the working directory).
+fn resolve_path(base: &Path, value: &str) -> PathBuf {
+    let in_home = if value == "~" {
+        Some("")
+    } else {
+        value.strip_prefix("~/")
+    };
+    match (in_home, std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => base.join(value),
     }
 }
 
@@ -433,6 +447,30 @@ mod tests {
             cfg.torrent_dir,
             PathBuf::from("/home/u/.config/Mirage/torrents")
         );
+    }
+
+    #[test]
+    fn the_readme_example_is_a_valid_config() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("```toml\n").expect("a TOML example") + "```toml\n".len();
+        let example = &readme[start..start + readme[start..].find("```").unwrap()];
+        let (cfg, warnings) = parse(example);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.client, "auto");
+        assert_eq!(cfg.per_leecher_kib_s, Some(64));
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_directory() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return;
+        };
+        let (cfg, _) = parse("torrent_dir = \"~/Torrents\"\noutput_stats = \"~\"");
+        assert_eq!(cfg.torrent_dir, home.join("Torrents"));
+        assert_eq!(cfg.output_stats, Some(home));
+        // A tilde elsewhere is part of the name.
+        let (cfg, _) = parse("torrent_dir = \"a~b\"");
+        assert_eq!(cfg.torrent_dir, PathBuf::from("/home/u/.config/Mirage/a~b"));
     }
 
     #[test]
