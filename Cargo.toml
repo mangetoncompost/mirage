@@ -3,7 +3,7 @@ name = "mirage-tui"
 authors = ["mangetoncompost"]
 version = "1.3.4"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "MIT"
 description = "CLI tool to fake your torrent upload in order to increase your ratio."
 repository = "https://github.com/mangetoncompost/mirage"
@@ -35,34 +35,37 @@ path = "src/main.rs"
 
 [dependencies]
 fastrand = "2.3"
-chrono = { version = "0.4.44", features = ["serde"] }
-tokio = { version = "1.50", features = ["full"] }
-futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
-once_cell = "1.21"
-sanitize-filename = "0.6"
+# UTC timestamps only: no time zone database, no locale.
+chrono = { version = "0.4.44", default-features = false, features = ["std", "now"] }
+# One thread drives everything: a handful of announces every few minutes
+# never needs a worker per core.
+tokio = { version = "1.50", features = ["rt", "macros", "time", "net", "signal", "sync"] }
 url = "2.5.6"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "charset", "http2"] }
+# gzip and deflate: the emulated clients send "Accept-Encoding: deflate, gzip",
+# so a tracker may answer in either.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip", "deflate", "http2"] }
 fake-torrent-client = "0.9.10"
-
-xdg = "3.0"
 toml = "1.1"
 
-# logging
+# logging (non-interactive mode only)
 tracing = "0.1.41"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
 
 # bittorrent parsing
 sha1_smol = "1.0"
 
-# file watching
-notify = "8.0"
-
 # live terminal UI (super-shell dashboard)
 crossterm = "0.29"
+# column widths of arbitrary torrent names (CJK, emoji, combining marks)
+unicode-width = "0.2"
 
+# lock-free swappable config and client shared by the engine and the dashboard
+arc-swap = "1.9"
+
+[target.'cfg(unix)'.dependencies]
+xdg = "3.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # read the installed Transmission version (Info.plist, binary or XML) for client="auto"
 plist = "1"
-
-# lock-free swappable config/snapshot shared between the engine and the native GUI
-arc-swap = "1.9"
 

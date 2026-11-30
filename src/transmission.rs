@@ -12,7 +12,6 @@
 //!   key=5D8BA306 (8 hex UPPERCASE, constant), numwant 80 started / 0 stopped,
 //!   headers: User-Agent, Accept: */*, Accept-Encoding: deflate, gzip.
 
-use std::path::Path;
 use tracing::{info, warn};
 
 use fake_torrent_client::clients::ClientVersion;
@@ -53,8 +52,9 @@ impl Version {
 }
 
 /// Detect the installed Transmission version on macOS, or None if absent/unparseable.
+#[cfg(target_os = "macos")]
 pub fn detect_macos() -> Option<Version> {
-    let path = Path::new(MAC_PLIST);
+    let path = std::path::Path::new(MAC_PLIST);
     if !path.exists() {
         return None;
     }
@@ -63,6 +63,12 @@ pub fn detect_macos() -> Option<Version> {
     let dict = value.as_dictionary()?;
     let raw = dict.get("CFBundleShortVersionString")?.as_string()?;
     parse_version(raw)
+}
+
+/// Elsewhere there is no app bundle to read: the built-in profile applies.
+#[cfg(not(target_os = "macos"))]
+pub fn detect_macos() -> Option<Version> {
+    None
 }
 
 /// Parse "4.1.1" -> (4,1,1); "4.0" -> (4,0,0); "3.00" -> (3,0,0); strips any

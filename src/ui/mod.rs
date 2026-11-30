@@ -1,4 +1,4 @@
-//! Live "super-shell" dashboard for Mirage.
+//! Live dashboard for Mirage.
 //!
 //! On an interactive stdout we paint a full-screen dashboard (header with
 //! client/peer/key/uptime, one row per torrent with seeders/leechers/upload
@@ -13,6 +13,7 @@ mod history;
 pub mod keys;
 mod notify;
 pub mod overlay;
+mod paste;
 mod render;
 mod snapshot;
 pub mod view;
@@ -30,8 +31,7 @@ use snapshot::{Frame, snapshot_client, snapshot_torrents};
 /// [`request_redraw`] after each handled key; the loop's `select!` awaits it and
 /// repaints immediately. A `Notify` coalesces: many keys before the next poll
 /// collapse into one wakeup, so a key storm never queues redundant frames.
-static REDRAW: once_cell::sync::Lazy<tokio::sync::Notify> =
-    once_cell::sync::Lazy::new(tokio::sync::Notify::new);
+static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Ask the render loop to repaint now (called from the key thread). Cheap and
 /// lock-free; safe to call from the non-async key thread.
@@ -68,31 +68,30 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_millis(400));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // Build one frame from a fresh snapshot and paint it. Returns nothing; pure
-    // except the single stdout write in draw::paint.
-    async fn render_once(spinner: usize) {
+    // Build one frame from a fresh snapshot and paint it. Synchronous: a frame
+    // is never left half-painted while the task waits, so nothing reaches the
+    // screen after shutdown restored the terminal.
+    fn render_once(spinner: usize) {
         let (w, h) = term_size();
-        let rows = snapshot_torrents().await;
+        let detail = overlay::detail_hash();
+        let rows = snapshot_torrents(detail);
         // Publish row identities for the key thread, then clamp the (atomic)
         // selection to the live count so a shrunk torrent list never leaves the
         // cursor past the end.
         view::set_rows(rows.iter().map(|r| r.info_hash).collect());
         let active = view::active_view();
-        // Clamp the selection only for list views (Dashboard/Torrents/Trackers); on
-        // the Speeds tab SEL is a settings-row index (0..=5) unrelated to torrent count.
+        // The selection is a torrent on the Torrents tab and a setting on
+        // the Speeds tab; the other tabs have none.
         use view::View;
         match active {
-            View::Dashboard | View::Torrents | View::Trackers => view::clamp_sel(rows.len()),
-            View::Speeds => view::clamp_sel(6),
-            // Ratio, Schedule, Network, Logs, Config, Client have no selectable list.
-            _ => {}
+            View::Torrents => view::clamp_sel(rows.len()),
+            View::Speeds => view::clamp_sel(keys::SPEED_ROWS),
+            View::Ratio | View::Settings => {}
         }
         let sel = view::sel();
-        let feed_lines = render::feed_capacity(h, rows.len(), 12);
-        let started = *crate::STARTED
-            .get()
-            .expect("STARTED set in main before UI spawn");
+        let feed_lines = render::feed_capacity(h, rows.len());
         let now = chrono::Utc::now();
+        let started = crate::STARTED.get().copied().unwrap_or(now);
 
         // Time-series sample for the history widgets: summed upload + summed
         // instantaneous speed across the (already-snapshotted) rows. Pushed once
@@ -103,16 +102,16 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let secs = (now - started).num_seconds().max(0);
         history::push_sample(secs, total_up, row_peak);
 
-        // Resolve the active overlay (Help / Palette / Detail / None) here so
-        // build_frame stays pure - it never reads the overlay atomics itself.
+        // Resolve the open overlay and its data here, so build_frame stays a
+        // pure function of the frame.
         let active_overlay = overlay::active();
 
-        // Milestone celebration (F1.3): ratio = total_up / total_seeding_length.
+        // Milestone celebration: ratio = total_up / total_seeding_length.
         // Only seeding torrents contribute to the denominator - downloading ones
         // haven't finished yet and their partial length would deflate the ratio.
         let total_seeding_len: u64 = rows
             .iter()
-            .filter(|r| !r.downloading && !r.busy)
+            .filter(|r| !r.downloading)
             .map(|r| r.length)
             .sum();
         let celebrate = overlay::check_milestone(total_up, total_seeding_len, spinner as u64);
@@ -161,22 +160,20 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
 
         // Tracker rollups for the `g`-toggled aggregated view. Computed from the
         // rows before they move into the frame; pure, no locks.
-        let tracker_aggs = snapshot::aggregate_trackers(&rows);
-        let trk_aggregated = view::trk_aggregated();
         // Plausibility linter (`!` overlay). Pure over the rows + the configured
         // upload cap; resolved here so build_frame only reads the result.
         let plausibility = snapshot::lint_plausibility(&rows, crate::CONFIG.load().max_upload_rate);
 
         let frame = Frame {
-            client: snapshot_client().await,
+            client: snapshot_client(),
             started,
             now,
             rows,
-            tracker_aggs,
-            trk_aggregated,
+            detail,
+            wire: overlay::wire_shown(),
+            confirm: overlay::confirm_targets(),
             plausibility,
             feed: events::snapshot(feed_lines),
-            feed_cap: feed_lines,
             term_h: h as usize,
             spinner,
             up_history: history::samples(),
@@ -200,8 +197,8 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let (mut sigwinch, mut sigcont) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
-            signal(SignalKind::window_change()).expect("SIGWINCH handler"),
-            signal(SignalKind::from_raw(18)).expect("SIGCONT handler"),
+            signal(SignalKind::window_change()).ok(),
+            signal(SignalKind::from_raw(18)).ok(),
         )
     };
 
@@ -213,34 +210,45 @@ pub async fn run(mut shutdown: tokio::sync::watch::Receiver<bool>) {
             biased;
             _ = shutdown.changed() => break,
             _ = tick.tick() => {
-                render_once(spinner).await;
+                render_once(spinner);
                 spinner = spinner.wrapping_add(1);
             }
-            _ = sigwinch.recv() => { render_once(spinner).await; }
-            _ = sigcont.recv() => {
+            _ = next_signal(&mut sigwinch) => { render_once(spinner); }
+            _ = next_signal(&mut sigcont) => {
                 // Guard: don't re-enter the alt screen after shutdown was signalled.
                 if !*shutdown.borrow() {
                     draw::reenter();
-                    render_once(spinner).await;
+                    render_once(spinner);
                 }
             }
             // Keypress wake: repaint at once so action feedback is immediate
             // instead of waiting up to one ~400ms tick. The spinner is not
             // advanced here so its cadence stays time-based, not key-based.
-            _ = REDRAW.notified() => { render_once(spinner).await; }
+            _ = REDRAW.notified() => { render_once(spinner); }
         }
         #[cfg(not(unix))]
         tokio::select! {
             biased;
             _ = shutdown.changed() => break,
             _ = tick.tick() => {
-                render_once(spinner).await;
+                render_once(spinner);
                 spinner = spinner.wrapping_add(1);
             }
-            _ = REDRAW.notified() => { render_once(spinner).await; }
+            _ = REDRAW.notified() => { render_once(spinner); }
         }
     }
     draw::restore();
+}
+
+/// The next delivery of a signal, or never when it could not be registered.
+#[cfg(unix)]
+async fn next_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Best-effort terminal size. `crossterm::terminal::size()` is authoritative on

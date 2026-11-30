@@ -27,9 +27,15 @@ to discuss the approach before writing code.
 ```
 cargo build --locked
 cargo test --locked
-cargo clippy --locked -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
+
+`cargo test` runs the unit tests, the render tests of every tab, and the
+end-to-end tests in `tests/e2e.rs`, which run the real binary against a tracker
+on loopback (no network access needed). A change to the dashboard's layout can
+be reviewed as text with
+`MIRAGE_DUMP_DIR=/tmp/views cargo test dump_views -- --ignored`.
 
 4. Open a pull request against `master` with a clear description of what
    changes and why.

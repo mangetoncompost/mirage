@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::str;
 
-use crate::torrent::TorrentError;
-
 #[derive(Debug, PartialEq)]
 pub enum BencodeValue {
     Integer(i64),
@@ -18,6 +16,17 @@ pub enum BencodeDecoderError {
     UnexpectedEndOfInput,
     ParseIntError(String), // Store error message as String
     Utf8Error(String),     // Store error message as String
+}
+
+impl std::fmt::Display for BencodeDecoderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BencodeDecoderError::InvalidFormat => f.write_str("invalid bencode"),
+            BencodeDecoderError::UnexpectedEndOfInput => f.write_str("truncated"),
+            BencodeDecoderError::ParseIntError(e) => write!(f, "bad number: {e}"),
+            BencodeDecoderError::Utf8Error(e) => write!(f, "bad text: {e}"),
+        }
+    }
 }
 
 // Convert ParseIntError to BencodeDecoderError
@@ -286,46 +295,6 @@ mod depth_tests {
     }
 }
 
-// `decode_top_level_with_info_span` captures the raw byte range of the info dict
-// during parsing, so the info_hash is taken from the source bytes. This encoder
-// remains only as a fallback and for round-trip use.
-pub fn encode_bencode_value(
-    value: &BencodeValue,
-    buffer: &mut Vec<u8>,
-) -> Result<(), TorrentError> {
-    match value {
-        BencodeValue::Integer(i) => {
-            buffer.push(b'i');
-            buffer.extend_from_slice(i.to_string().as_bytes());
-            buffer.push(b'e');
-        }
-        BencodeValue::ByteString(s) => {
-            buffer.extend_from_slice(s.len().to_string().as_bytes());
-            buffer.push(b':');
-            buffer.extend_from_slice(s);
-        }
-        BencodeValue::List(list) => {
-            buffer.push(b'l');
-            for item in list {
-                encode_bencode_value(item, buffer)?;
-            }
-            buffer.push(b'e');
-        }
-        BencodeValue::Dictionary(dict) => {
-            buffer.push(b'd');
-            for (key, val) in dict.iter() {
-                // Keys must be byte strings and sorted, BTreeMap ensures sorted iteration
-                buffer.extend_from_slice(key.len().to_string().as_bytes());
-                buffer.push(b':');
-                buffer.extend_from_slice(key);
-                encode_bencode_value(val, buffer)?;
-            }
-            buffer.push(b'e');
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,92 +475,5 @@ mod tests {
             decoder.decode(),
             Err(BencodeDecoderError::UnexpectedEndOfInput)
         ));
-    }
-
-    // --- Encoder Tests ---
-
-    #[test]
-    fn test_encode_integer() {
-        let mut buffer = Vec::new();
-        encode_bencode_value(&bint(42), &mut buffer).unwrap();
-        assert_eq!(buffer, b"i42e");
-    }
-
-    #[test]
-    fn test_encode_integer_negative() {
-        let mut buffer = Vec::new();
-        encode_bencode_value(&bint(-123), &mut buffer).unwrap();
-        assert_eq!(buffer, b"i-123e");
-    }
-
-    #[test]
-    fn test_encode_byte_string() {
-        let mut buffer = Vec::new();
-        encode_bencode_value(&bstring(b"hello"), &mut buffer).unwrap();
-        assert_eq!(buffer, b"5:hello");
-    }
-
-    #[test]
-    fn test_encode_byte_string_empty() {
-        let mut buffer = Vec::new();
-        encode_bencode_value(&bstring(b""), &mut buffer).unwrap();
-        assert_eq!(buffer, b"0:");
-    }
-
-    #[test]
-    fn test_encode_list() {
-        let mut buffer = Vec::new();
-        let list = BencodeValue::List(vec![bint(1), bstring(b"two")]);
-        encode_bencode_value(&list, &mut buffer).unwrap();
-        assert_eq!(buffer, b"li1e3:twoe");
-    }
-
-    #[test]
-    fn test_encode_dictionary() {
-        let mut buffer = Vec::new();
-        let mut dict = BTreeMap::new();
-        dict.insert(b"cow".to_vec(), bstring(b"moo"));
-        dict.insert(b"spam".to_vec(), bstring(b"eggs"));
-        encode_bencode_value(&BencodeValue::Dictionary(dict), &mut buffer).unwrap();
-        // BTreeMap ensures keys are sorted: "cow" < "spam"
-        assert_eq!(buffer, b"d3:cow3:moo4:spam4:eggse");
-    }
-
-    // --- Roundtrip Tests ---
-
-    #[test]
-    fn test_roundtrip_integer() {
-        let original = bint(999);
-        let mut buffer = Vec::new();
-        encode_bencode_value(&original, &mut buffer).unwrap();
-        let mut decoder = BencodeDecoder::new(&buffer);
-        assert_eq!(decoder.decode().unwrap(), original);
-    }
-
-    #[test]
-    fn test_roundtrip_string() {
-        let original = bstring(b"test data");
-        let mut buffer = Vec::new();
-        encode_bencode_value(&original, &mut buffer).unwrap();
-        let mut decoder = BencodeDecoder::new(&buffer);
-        assert_eq!(decoder.decode().unwrap(), original);
-    }
-
-    #[test]
-    fn test_roundtrip_complex() {
-        let mut inner_dict = BTreeMap::new();
-        inner_dict.insert(b"pieces".to_vec(), bstring(b"\x00\x01\x02\x03"));
-        inner_dict.insert(b"length".to_vec(), bint(12345));
-
-        let mut outer_dict = BTreeMap::new();
-        outer_dict.insert(b"announce".to_vec(), bstring(b"http://tracker.example.com"));
-        outer_dict.insert(b"info".to_vec(), BencodeValue::Dictionary(inner_dict));
-
-        let original = BencodeValue::Dictionary(outer_dict);
-        let mut buffer = Vec::new();
-        encode_bencode_value(&original, &mut buffer).unwrap();
-
-        let mut decoder = BencodeDecoder::new(&buffer);
-        assert_eq!(decoder.decode().unwrap(), original);
     }
 }

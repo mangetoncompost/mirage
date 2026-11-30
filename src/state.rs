@@ -1,191 +1,214 @@
 //! Persistence of each torrent's simulated download phase, keyed by info_hash,
 //! so a restart resumes (completed torrents seed immediately, partially
-//! downloaded ones continue from where they left off - never re-downloading
-//! from scratch, which would itself be a tell).
+//! downloaded ones continue where they left off - never re-downloading from
+//! scratch, which would itself be a tell). Also the single-instance lock: two
+//! Mirage processes would announce the same torrents under two peer ids and
+//! overwrite each other's state.
 //!
-//! Hand-rolled JSON (the project already hand-rolls bencode + json_output, and
-//! pulls no serde crate). Atomic write: temp + fsync + rename. Robust to a
-//! missing/corrupt file, removed/new torrents, and file-size changes.
+//! The file keeps every torrent ever seen (a few dozen bytes each), so a
+//! torrent whose file is removed (or sent to `removed/` from the dashboard)
+//! and later put back resumes where it left off.
 //!
-//! **Schema versions:**
-//! - v1 - `{version:1, torrents:[{info_hash, length, downloaded, seeding}]}`
-//! - v2 - adds optional `upload_target` per torrent (F2.2 ratio cap)
-//!
-//! The parser accepts both versions: v1 files default `upload_target` to None,
-//! so upgrading from v1 → v2 is transparent. v1 files are NOT re-written as v2
-//! until the next save (which always writes v2).
+//! Hand-rolled JSON (the project pulls no serde crate):
+//! `{"version":2,"torrents":[{"info_hash","length","downloaded","seeding"}]}`.
+//! Version 1 has the same fields; an `upload_target` left by older versions is
+//! ignored.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use tracing::warn;
 
-use crate::TORRENTS;
+use crate::registry::Slot;
 use crate::torrent::{DownloadState, Torrent};
 
-/// One persisted entry (keyed by 40-hex info_hash in the map).
+/// One torrent's persisted download phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Entry {
     pub length: u64,
     pub downloaded: u64,
     pub seeding: bool,
-    /// F2.2 ratio cap. None when not set or when loaded from a v1 file.
-    pub upload_target: Option<u64>,
 }
 
-/// 40-char lowercase hex of a 20-byte info hash (stable across file moves).
-fn hex40(h: &[u8; 20]) -> String {
-    let mut s = String::with_capacity(40);
-    for b in h {
-        s.push_str(&format!("{:02x}", b));
+impl Entry {
+    fn of(t: &Torrent) -> Self {
+        Entry {
+            length: t.length,
+            downloaded: t.declared_downloaded(),
+            seeding: t.is_seeding(),
+        }
     }
-    s
 }
 
-/// Resolve the state file path (XDG state dir on Unix, torrent_dir sidecar elsewhere).
-fn state_path() -> PathBuf {
+static ENTRIES: LazyLock<Mutex<HashMap<[u8; 20], Entry>>> = LazyLock::new(|| Mutex::new(load()));
+/// The document last written: an unchanged state is not rewritten, and saves
+/// never interleave.
+static WRITTEN: tokio::sync::Mutex<String> = tokio::sync::Mutex::const_new(String::new());
+
+fn entries() -> MutexGuard<'static, HashMap<[u8; 20], Entry>> {
+    ENTRIES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The directory holding the state file, the instance lock and exports: the
+/// XDG state directory on Unix, the torrent folder elsewhere.
+pub fn dir() -> PathBuf {
     #[cfg(unix)]
-    if let Ok(p) = xdg::BaseDirectories::with_prefix("Mirage").place_state_file("state.json") {
-        return p;
+    if let Some(dir) = xdg::BaseDirectories::with_prefix("Mirage").get_state_home() {
+        return dir;
     }
-    let dir = crate::CONFIG.load().torrent_dir.clone();
-    dir.join(".mirage_state.json")
+    crate::CONFIG.load().torrent_dir.clone()
 }
 
-/// Atomically persist all torrents' download state (temp + fsync + rename).
-/// Uses try_lock to skip torrents mid-announce (they keep their last persisted
-/// value; the next save catches them). Never partially overwrites on a crash.
-pub async fn save() -> std::io::Result<()> {
-    let path = state_path();
-    let tmp = path.with_extension("json.tmp");
-    let mut s = String::from("{\"version\":2,\"torrents\":[\n");
-    {
-        let list = TORRENTS.read().await;
-        let mut first = true;
-        for m in list.iter() {
-            if let Ok(t) = m.try_lock() {
-                if !first {
-                    s.push_str(",\n");
-                }
-                first = false;
-                s.push_str(&format!(
-                    "{{\"info_hash\":\"{}\",\"length\":{},\"downloaded\":{},\"seeding\":{}",
-                    hex40(&t.info_hash),
-                    t.length,
-                    t.declared_downloaded(),
-                    t.is_seeding()
-                ));
-                if let Some(target) = t.upload_target {
-                    s.push_str(&format!(",\"upload_target\":{target}"));
-                }
-                s.push('}');
-            }
-        }
-    }
-    s.push_str("\n]}");
-    if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    tokio::fs::write(&tmp, s.as_bytes()).await?;
-    tokio::fs::File::open(&tmp).await?.sync_all().await?;
-    tokio::fs::rename(&tmp, &path).await
-}
-
-/// Parse the state file into a map keyed by 40-hex info_hash. Returns an empty
-/// map on a missing file, and an empty map + warning on a corrupt one (so all
-/// torrents fall back to their constructor default).
-pub fn load_dict() -> HashMap<String, Entry> {
-    let raw = match std::fs::read_to_string(state_path()) {
-        Ok(r) => r,
-        Err(_) => return HashMap::new(), // missing -> defaults
-    };
-    match parse_state(&raw) {
-        Some(d) => d,
-        None => {
-            warn!("Mirage state file is corrupt, ignoring it");
-            HashMap::new()
-        }
-    }
-}
-
-/// Apply one persisted entry (looked up by this torrent's info_hash) to a
-/// freshly parsed torrent, with full validation. Resets dl_last_tick so downtime
-/// is NOT credited as download progress. No-op if the torrent isn't in the dict.
-pub fn apply(t: &mut Torrent, dict: &HashMap<String, Entry>) {
-    let Some(e) = dict.get(&hex40(&t.info_hash)) else {
-        return; // unmatched -> keep constructor default (Downloading, or 0-len Seeding)
-    };
-    if e.length != t.length {
-        // File changed under this info_hash: don't trust a stale `downloaded`
-        // against a different size - restart the download.
-        t.dl_state = if t.length == 0 {
-            DownloadState::Seeding
-        } else {
-            DownloadState::Downloading { downloaded: 0 }
-        };
-        t.completed_sent = false;
-    } else if e.seeding {
-        t.dl_state = DownloadState::Seeding;
-        t.completed_sent = true; // completed in a prior session; don't re-fire it
+fn state_path() -> PathBuf {
+    if cfg!(unix) {
+        dir().join("state.json")
     } else {
-        let d = e.downloaded.min(t.length); // clamp overshoot
-        t.dl_state = if d >= t.length {
-            DownloadState::Seeding
-        } else {
-            DownloadState::Downloading { downloaded: d }
-        };
-        t.completed_sent = false;
+        dir().join(".mirage_state.json")
     }
-    // Restore upload target if set (F2.2 ratio cap).
-    t.upload_target = e.upload_target;
+}
+
+/// Read the state file. A missing file is an empty state; a corrupt one is set
+/// aside (renamed `.corrupt`) rather than silently overwritten by the next save.
+fn load() -> HashMap<[u8; 20], Entry> {
+    let path = state_path();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            warn!("Cannot read {}: {e}", path.display());
+            return HashMap::new();
+        }
+    };
+    parse_state(&raw).unwrap_or_else(|| {
+        let aside = path.with_extension("json.corrupt");
+        warn!(
+            "{} is corrupt, moved to {}; downloads restart",
+            path.display(),
+            aside.display()
+        );
+        crate::ui::emit(
+            crate::ui::EventKind::Error,
+            "state",
+            "state file corrupt, set aside",
+        );
+        let _ = std::fs::rename(&path, &aside);
+        HashMap::new()
+    })
+}
+
+/// Resume a freshly parsed torrent from its persisted entry, if any.
+pub fn apply(t: &mut Torrent) {
+    let entry = entries().get(&t.info_hash).copied();
+    apply_entry(t, entry);
+}
+
+/// Restores the download phase with full validation. Resets dl_last_tick so
+/// downtime is NOT credited as download progress.
+fn apply_entry(t: &mut Torrent, entry: Option<Entry>) {
+    let Some(e) = entry else {
+        return; // never seen: keep the constructor default
+    };
+    t.dl_state = if e.length != t.length {
+        // Same info hash, different size: the old progress means nothing.
+        Torrent::initial_dl_state(t.length)
+    } else if e.seeding || e.downloaded >= t.length {
+        DownloadState::Seeding
+    } else {
+        DownloadState::Downloading {
+            downloaded: e.downloaded,
+        }
+    };
+    // Seeding from a previous session: `completed` went out back then (or the
+    // torrent started complete), so it is not owed.
+    t.completed_sent = t.is_seeding();
     t.dl_last_tick = std::time::Instant::now();
+}
+
+/// Record the given torrents and write the state file if anything changed.
+pub async fn save(slots: &[Arc<Slot>]) -> io::Result<()> {
+    let doc = {
+        let mut map = entries();
+        for slot in slots {
+            let t = slot.lock();
+            map.insert(t.info_hash, Entry::of(&t));
+        }
+        serialize(&map)
+    };
+    let mut written = WRITTEN.lock().await;
+    if *written == doc {
+        return Ok(());
+    }
+    let path = state_path();
+    let bytes = doc.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::utils::write_atomic(&path, bytes.as_bytes())
+    })
+    .await
+    .map_err(io::Error::other)??;
+    *written = doc;
+    Ok(())
+}
+
+fn hex40(h: &[u8; 20]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex40(s: &str) -> Option<[u8; 20]> {
+    if s.len() != 40 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The state document, entries sorted so equal states give equal text.
+fn serialize(map: &HashMap<[u8; 20], Entry>) -> String {
+    let mut lines: Vec<String> = map
+        .iter()
+        .map(|(hash, e)| {
+            format!(
+                "{{\"info_hash\":\"{}\",\"length\":{},\"downloaded\":{},\"seeding\":{}}}",
+                hex40(hash),
+                e.length,
+                e.downloaded,
+                e.seeding
+            )
+        })
+        .collect();
+    lines.sort();
+    format!("{{\"version\":2,\"torrents\":[\n{}\n]}}", lines.join(",\n"))
 }
 
 /// Minimal tolerant parser for the flat, machine-generated state JSON. Any
 /// malformed object rejects the whole file (-> None). Accepts v1 and v2.
-fn parse_state(raw: &str) -> Option<HashMap<String, Entry>> {
-    // Accept version 1 (no upload_target) and version 2 (with optional upload_target).
-    let is_v1 = raw.contains("\"version\":1");
-    let is_v2 = raw.contains("\"version\":2");
-    if !is_v1 && !is_v2 {
+fn parse_state(raw: &str) -> Option<HashMap<[u8; 20], Entry>> {
+    if !raw.contains("\"version\":1") && !raw.contains("\"version\":2") {
         return None;
     }
     const KEY: &str = "\"info_hash\":\"";
     let mut map = HashMap::new();
     let mut rest = raw;
     while let Some(start) = rest.find(KEY) {
-        // `after` starts right after the opening quote of the hash value.
         let after = &rest[start + KEY.len()..];
         let end = after.find('"')?;
-        let hash = &after[..end];
-        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        // `obj_tail` starts right after the hash closing quote.
-        let obj_tail = &after[end..];
-        // The object ends at the first `}` in obj_tail (this is the machine-
-        // generated flat format: no nested objects).
-        let obj_end = obj_tail.find('}').map(|i| i + 1).unwrap_or(obj_tail.len());
-        let obj = &obj_tail[..obj_end];
-
-        let length = extract_u64(obj, "\"length\":")?;
-        let downloaded = extract_u64(obj, "\"downloaded\":")?;
-        let seeding = extract_bool(obj, "\"seeding\":")?;
-        // upload_target is optional even in v2 (not all torrents have a cap).
-        let upload_target = if is_v2 {
-            extract_u64_opt(obj, "\"upload_target\":")
-        } else {
-            None
+        let hash = unhex40(&after[..end])?;
+        // The object ends at the first `}` (flat format: no nested objects).
+        let tail = &after[end..];
+        let obj = &tail[..tail.find('}').map_or(tail.len(), |i| i + 1)];
+        let entry = Entry {
+            length: extract_u64(obj, "\"length\":")?,
+            downloaded: extract_u64(obj, "\"downloaded\":")?,
+            seeding: extract_bool(obj, "\"seeding\":")?,
         };
-        map.insert(
-            hash.to_string(),
-            Entry {
-                length,
-                downloaded,
-                seeding,
-                upload_target,
-            },
-        );
-        // Advance past the matched KEY so the next iteration finds the next object.
-        rest = &rest[start + KEY.len()..];
+        map.insert(hash, entry);
+        rest = after;
     }
     Some(map)
 }
@@ -195,11 +218,6 @@ fn extract_u64(s: &str, key: &str) -> Option<u64> {
     let i = s.find(key)? + key.len();
     let digits: String = s[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u64>().ok()
-}
-
-/// Like `extract_u64` but returns None gracefully if the key is absent.
-fn extract_u64_opt(s: &str, key: &str) -> Option<u64> {
-    extract_u64(s, key)
 }
 
 /// Extract the bool value following `key` in `s`.
@@ -215,127 +233,128 @@ fn extract_bool(s: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// Outcome of taking the single-instance lock.
+pub enum Instance {
+    /// This process is the only Mirage; the lock lasts as long as the file.
+    Acquired(#[allow(dead_code)] std::fs::File),
+    /// Another Mirage holds the lock.
+    Running,
+    /// The lock file cannot be used (read-only disk, permissions): run anyway.
+    Unavailable(io::Error),
+}
+
+/// Take the single-instance lock. The OS releases it when the process ends,
+/// however it ends, so a crash never leaves a stale lock behind.
+pub fn lock_instance() -> Instance {
+    let dir = dir();
+    let path = if cfg!(unix) {
+        dir.join("mirage.lock")
+    } else {
+        dir.join(".mirage.lock")
+    };
+    let file = std::fs::create_dir_all(&dir).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+    });
+    match file {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Instance::Acquired(file),
+            Err(std::fs::TryLockError::WouldBlock) => Instance::Running,
+            Err(std::fs::TryLockError::Error(e)) => Instance::Unavailable(e),
+        },
+        Err(e) => Instance::Unavailable(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::torrent::tests::sample;
+
+    const A: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    const B: &str = "00112233445566778899aabbccddeeff00112233";
 
     fn entry(length: u64, downloaded: u64, seeding: bool) -> Entry {
         Entry {
             length,
             downloaded,
             seeding,
-            upload_target: None,
         }
     }
 
     #[test]
-    fn parse_roundtrip_and_corrupt() {
-        let good_v1 = "{\"version\":1,\"torrents\":[\n\
-            {\"info_hash\":\"aabbccddeeff00112233445566778899aabbccdd\",\"length\":1000,\"downloaded\":400,\"seeding\":false},\n\
-            {\"info_hash\":\"00112233445566778899aabbccddeeff00112233\",\"length\":2000,\"downloaded\":2000,\"seeding\":true}\n]}";
-        let d = parse_state(good_v1).expect("should parse v1");
+    fn parse_v1_v2_and_reject_corrupt() {
+        let v1 = format!(
+            "{{\"version\":1,\"torrents\":[\n\
+             {{\"info_hash\":\"{A}\",\"length\":1000,\"downloaded\":400,\"seeding\":false}},\n\
+             {{\"info_hash\":\"{B}\",\"length\":2000,\"downloaded\":2000,\"seeding\":true}}\n]}}"
+        );
+        let d = parse_state(&v1).expect("v1 parses");
         assert_eq!(d.len(), 2);
-        let a = d.get("aabbccddeeff00112233445566778899aabbccdd").unwrap();
-        assert_eq!((a.length, a.downloaded, a.seeding), (1000, 400, false));
-        assert_eq!(a.upload_target, None); // v1 has no target
-        let b = d.get("00112233445566778899aabbccddeeff00112233").unwrap();
-        assert!(b.seeding);
+        assert_eq!(d[&unhex40(A).unwrap()], entry(1000, 400, false));
+        assert!(d[&unhex40(B).unwrap()].seeding);
 
-        // v2 with upload_target
-        let good_v2 = "{\"version\":2,\"torrents\":[\n\
-            {\"info_hash\":\"aabbccddeeff00112233445566778899aabbccdd\",\"length\":1000,\"downloaded\":400,\"seeding\":false,\"upload_target\":5000000}\n]}";
-        let d2 = parse_state(good_v2).expect("should parse v2");
-        let a2 = d2.get("aabbccddeeff00112233445566778899aabbccdd").unwrap();
-        assert_eq!(a2.upload_target, Some(5_000_000));
+        // An upload_target from an older version is ignored.
+        let v2 = format!(
+            "{{\"version\":2,\"torrents\":[{{\"info_hash\":\"{A}\",\"length\":1000,\
+             \"downloaded\":400,\"seeding\":false,\"upload_target\":5000000}}]}}"
+        );
+        assert_eq!(
+            parse_state(&v2).unwrap()[&unhex40(A).unwrap()],
+            entry(1000, 400, false)
+        );
 
-        // unknown version -> None
         assert!(parse_state("{\"version\":3,\"torrents\":[]}").is_none());
         assert!(parse_state("not json at all").is_none());
-        // missing field -> None
+        let missing =
+            format!("{{\"version\":1,\"torrents\":[{{\"info_hash\":\"{A}\",\"length\":10}}]}}");
+        assert!(parse_state(&missing).is_none());
+        let bad_hash = "{\"version\":1,\"torrents\":[{\"info_hash\":\"zz\",\"length\":1,\"downloaded\":0,\"seeding\":false}]}";
+        assert!(parse_state(bad_hash).is_none());
+    }
+
+    #[test]
+    fn serialize_round_trips_in_a_stable_order() {
+        let mut map = HashMap::new();
+        map.insert(unhex40(A).unwrap(), entry(1000, 400, false));
+        map.insert(unhex40(B).unwrap(), entry(2000, 2000, true));
+        let doc = serialize(&map);
+        assert_eq!(parse_state(&doc).unwrap(), map);
+        assert_eq!(doc, serialize(&map.clone()));
         assert!(
-            parse_state(
-                "{\"version\":1,\"torrents\":[{\"info_hash\":\"aabbccddeeff00112233445566778899aabbccdd\",\"length\":10}]}"
-            )
-            .is_none()
+            doc.find(B).unwrap() < doc.find(A).unwrap(),
+            "sorted by hash"
         );
     }
 
     #[test]
     fn apply_validates() {
-        use crate::torrent::DownloadState;
-        let mut t = crate::torrent::Torrent {
-            name: "x".into(),
-            urls: vec![],
-            length: 1000,
-            private: false,
-            uploaded: 0,
-            last_announce: std::time::Instant::now(),
-            info_hash: [0xAB; 20],
-            info_hash_urlencoded: String::new(),
-            seeders: 0,
-            leechers: 0,
-            next_upload_speed: 0,
-            interval: 0,
-            error_count: 0,
-            encoding: None,
-            min_interval: None,
-            tracker_id: None,
-            source_path: None,
-            speed_seed: 0,
-            origin: std::time::Instant::now(),
-            dl_state: DownloadState::Downloading { downloaded: 0 },
-            dl_rate: 1,
-            dl_last_tick: std::time::Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
-            last_wire: None,
-        };
-        let key = hex40(&t.info_hash);
+        let mut t = sample(1000, DownloadState::Downloading { downloaded: 0 });
+        t.completed_sent = false;
 
-        // matching length, partial -> resumes
-        let mut dict = HashMap::new();
-        dict.insert(key.clone(), entry(1000, 500, false));
-        apply(&mut t, &dict);
+        apply_entry(&mut t, Some(entry(1000, 500, false)));
         assert_eq!(t.dl_state, DownloadState::Downloading { downloaded: 500 });
+        assert!(!t.completed_sent);
 
-        // seeding -> Seeding + completed_sent
-        let mut dict = HashMap::new();
-        dict.insert(key.clone(), entry(1000, 1000, true));
-        apply(&mut t, &dict);
+        apply_entry(&mut t, Some(entry(1000, 1000, true)));
         assert_eq!(t.dl_state, DownloadState::Seeding);
-        assert!(t.completed_sent);
+        assert!(t.completed_sent, "completed went out in a previous session");
 
-        // upload_target restored
-        let mut dict = HashMap::new();
-        dict.insert(
-            key.clone(),
-            Entry {
-                length: 1000,
-                downloaded: 1000,
-                seeding: true,
-                upload_target: Some(123456),
-            },
-        );
-        apply(&mut t, &dict);
-        assert_eq!(t.upload_target, Some(123456));
-
-        // length mismatch -> restart download
-        t.dl_state = DownloadState::Downloading { downloaded: 999 };
-        let mut dict = HashMap::new();
-        dict.insert(key.clone(), entry(42, 10, false));
-        apply(&mut t, &dict);
+        // Same hash, different size: restart the download.
+        apply_entry(&mut t, Some(entry(42, 10, false)));
         assert_eq!(t.dl_state, DownloadState::Downloading { downloaded: 0 });
+        assert!(!t.completed_sent);
 
-        // overshoot -> clamped to Seeding
-        let mut dict = HashMap::new();
-        dict.insert(key.clone(), entry(1000, 99999, false));
-        apply(&mut t, &dict);
+        // Overshoot: clamped to Seeding.
+        apply_entry(&mut t, Some(entry(1000, 99_999, false)));
         assert_eq!(t.dl_state, DownloadState::Seeding);
 
-        // unmatched -> unchanged
+        // Unknown torrent: unchanged.
         let before = t.dl_state;
-        apply(&mut t, &HashMap::new());
+        apply_entry(&mut t, None);
         assert_eq!(t.dl_state, before);
     }
 }

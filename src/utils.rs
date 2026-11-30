@@ -28,34 +28,105 @@ pub fn format_bytes_u64(bytes: u64) -> String {
 }
 
 pub fn percent_encoding(input: &[u8]) -> String {
-    let mut encoded_string = String::new();
-    let hex_chars = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
-    ];
-
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(input.len() * 3);
     for &byte in input {
-        // Vérifie si l'octet est un caractère "unreserved" (RFC 3986)
-        if byte.is_ascii_digit()
-            || byte.is_ascii_lowercase()
-            || byte.is_ascii_uppercase()
-            || byte == b'.'
-            || byte == b'-'
-            || byte == b'_'
-            || byte == b'~'
-        {
-            encoded_string.push(byte as char); // add as char
+        // RFC 3986 unreserved characters pass through, everything else is %XX.
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'~') {
+            encoded.push(byte as char);
         } else {
-            // encode to %XX
-            encoded_string.push('%');
-            encoded_string.push(hex_chars[((byte >> 4) & 0xf) as usize]);
-            encoded_string.push(hex_chars[(byte & 0xf) as usize]);
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0xf) as usize] as char);
         }
     }
-    encoded_string
+    encoded
+}
+
+/// Decode a percent-encoded (form-encoded) string back to raw bytes. Client
+/// profiles store their peer_id URL-encoded for the HTTP query; the UDP
+/// protocol needs the raw 20 bytes. Malformed escapes are kept literally.
+pub fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A JSON string literal (quotes included), escaped per RFC 8259.
+pub fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A tracker URL cut to its origin (`scheme://host[:port]`). Private trackers
+/// put the user's passkey in the path or the query: whatever leaves the
+/// process (logs, stats file, exports) carries the origin only.
+pub fn redact_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(host), Some(port)) => format!("{}://{host}:{port}", u.scheme()),
+            (Some(host), None) => format!("{}://{host}", u.scheme()),
+            (None, _) => String::from("(invalid tracker URL)"),
+        },
+        Err(_) => String::from("(invalid tracker URL)"),
+    }
+}
+
+/// Replace `path` with `bytes` atomically: write a sibling temp file, flush it
+/// to disk, then rename it over the target, so a reader or a crash never sees
+/// a truncated file. The temp name does not end in `.torrent` or `.json`, so
+/// the folder scan never picks it up half-written.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = std::path::PathBuf::from(tmp);
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Base64-encode `input` (RFC 4648 standard alphabet, with padding). Used for
-/// OSC-52 clipboard export (F2.3). No new crate - the alphabet is tiny and the
+/// OSC-52 clipboard export. No new crate - the alphabet is tiny and the
 /// operation is one-shot, so a local 30-line impl keeps the zero-new-crate invariant.
 pub fn base64_encode(input: &[u8]) -> String {
     const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -175,5 +246,45 @@ mod tests {
         );
     }
 
-    // [181, 7, 198, 150, 79, 250, 63, 170, 170, 26, 163, 172, 45, 66, 45, 57, 169, 201, 226, 70] => should be b507c6964ffa3faaaa1aa3ac2d422d39a9c9e246
+    #[test]
+    fn percent_decode_inverts_form_encoding() {
+        assert_eq!(percent_decode("-qB4420-%21a+b"), b"-qB4420-!a b");
+        assert_eq!(percent_decode("%7e%7E"), b"~~");
+        // Malformed or truncated escapes stay literal.
+        assert_eq!(percent_decode("100%"), b"100%");
+        assert_eq!(percent_decode("%zz"), b"%zz");
+        assert_eq!(percent_decode("a%4"), b"a%4");
+    }
+
+    #[test]
+    fn json_string_escapes() {
+        assert_eq!(json_string("plain"), "\"plain\"");
+        assert_eq!(json_string("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(json_string("l1\nl2\u{1}"), r#""l1\nl2\u0001""#);
+    }
+
+    #[test]
+    fn redact_url_keeps_only_the_origin() {
+        assert_eq!(
+            redact_url("https://t.example/0123abcd/announce?passkey=x"),
+            "https://t.example"
+        );
+        assert_eq!(
+            redact_url("udp://tracker.example:6969/announce"),
+            "udp://tracker.example:6969"
+        );
+        assert_eq!(redact_url("not a url"), "(invalid tracker URL)");
+    }
+
+    #[test]
+    fn write_atomic_replaces_the_file() {
+        let dir = std::env::temp_dir().join(format!("mirage-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert!(!dir.join("out.json.part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

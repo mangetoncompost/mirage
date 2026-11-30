@@ -4,7 +4,7 @@
 //! followed by a clear-to-EOL so a shorter frame never leaves stale glyphs.
 
 use crate::ui::events::{EventKind, UiEvent};
-use crate::ui::snapshot::{Frame, TorrentView};
+use crate::ui::snapshot::Frame;
 use crate::ui::view::View;
 use crate::utils::{format_bytes, format_bytes_u64};
 
@@ -130,32 +130,12 @@ fn dwidth(s: &str) -> usize {
     s.chars().map(cell_width).sum()
 }
 
-/// Terminal cell width of a single char: 2 for emoji / wide symbols, 0 for
-/// zero-width combining marks, 1 otherwise. Deliberately small (no unicode-width
-/// dep): covers the glyphs we actually emit (box, braille, arrows, emoji).
+/// Terminal cell width of a single char, per Unicode's East Asian Width and
+/// emoji tables: 2 for CJK and emoji, 0 for combining marks and controls, 1
+/// otherwise. Torrent names are arbitrary text: a wrong width here shifts the
+/// box borders.
 fn cell_width(ch: char) -> usize {
-    let c = ch as u32;
-    if c == 0 {
-        return 0;
-    }
-    // zero-width joiner / variation selectors / combining marks
-    if c == 0x200D || (0xFE00..=0xFE0F).contains(&c) || (0x0300..=0x036F).contains(&c) {
-        return 0;
-    }
-    // common wide / emoji blocks (enough for our event glyphs)
-    let wide = (0x1100..=0x115F).contains(&c)            // Hangul Jamo
-        || (0x2600..=0x27BF).contains(&c)                // Misc symbols + Dingbats (✖ ➕ ➖ ⚠)
-        || (0x2B00..=0x2BFF).contains(&c)                // arrows/symbols (⬆)
-        || (0x1F000..=0x1FAFF).contains(&c)              // emoji (📡 🌱 🔌)
-        || (0x2300..=0x23FF).contains(&c)                // misc technical (some emoji)
-        || (0xFE30..=0xFE4F).contains(&c)
-        || (0x3000..=0x303F).contains(&c)                // CJK symbols
-        || (0x3040..=0x9FFF).contains(&c)                // CJK
-        || (0xAC00..=0xD7A3).contains(&c)                // Hangul syllables
-        || (0xF900..=0xFAFF).contains(&c)                // CJK compat
-        || (0xFF00..=0xFF60).contains(&c)                // fullwidth forms
-        || (0xFFE0..=0xFFE6).contains(&c);
-    if wide { 2 } else { 1 }
+    unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
 }
 
 /// Measure the *visible* cell width of a string that may contain ANSI escapes,
@@ -263,31 +243,42 @@ fn box_set(utf8: bool) -> Box {
     }
 }
 
-/// How many feed lines fit on the dashboard after everything else, so the feed
-/// pane (padded with blanks) makes the box fill the window exactly.
-pub fn feed_capacity(term_h: u16, n_rows: usize, max_visible_rows: usize) -> usize {
-    // header: top border + tab strip + sep + client + sep   = 5
-    // table:  column header + visible rows + selected-progress
-    // feed:   "recent" separator + lines …
-    // footer: separator + totals + bottom border            = 3
-    let shown_rows = n_rows.min(max_visible_rows) + if n_rows > max_visible_rows { 1 } else { 0 };
-    let selected_progress = if n_rows > 0 { 1 } else { 0 };
-    let fixed = 5 + (1 + shown_rows + selected_progress) + 1 /* feed sep */ + 3;
-    (term_h as usize).saturating_sub(fixed).min(60)
-}
-
 /// Maximum torrent rows we draw before collapsing the rest into "(+N more)".
 const MAX_VISIBLE_ROWS: usize = 12;
 
-/// The ten tab labels, in order. Index == `View as usize`.
-const TAB_LABELS: [&str; 10] = [
-    "dash", "tor", "trk", "spd", "cli", "sch", "net", "log", "cfg", "rto",
-];
+/// The dashboard's torrent rows for a window `term_h` rows tall: how many are
+/// drawn, and whether a "(+N more)" line follows. The rest of the window goes
+/// to the event feed.
+fn dash_rows(term_h: usize, n: usize) -> (usize, bool) {
+    // Frame chrome (6), client line and its rule (2), column header (1),
+    // the feed's rule (1).
+    let room = term_h.saturating_sub(10);
+    let visible = n.min(MAX_VISIBLE_ROWS).min(room);
+    if visible < n {
+        // Keep a row for the "(+N more)" line.
+        let visible = visible.min(room.saturating_sub(1));
+        (visible, true)
+    } else {
+        (visible, false)
+    }
+}
+
+/// How many feed lines fit under the dashboard's torrent rows.
+pub fn feed_capacity(term_h: u16, n_rows: usize) -> usize {
+    let term_h = usize::from(term_h);
+    let (visible, more) = dash_rows(term_h, n_rows);
+    term_h
+        .saturating_sub(10 + visible + usize::from(more))
+        .min(60)
+}
+
+/// The tab labels, in `View` order; key `n` selects tab `n`.
+const TAB_LABELS: [&str; 4] = ["torrents", "speeds", "ratio", "settings"];
 
 /// Build the whole frame as one ANSI string ready for `draw::paint`.
 ///
-/// `view` selects which of the ten tab bodies to render; `sel` is the
-/// highlighted row within list-style views (Dashboard/Torrents/Trackers).
+/// `view` selects the tab; `sel` is the highlighted torrent (Torrents tab) or
+/// setting (Speeds tab).
 pub fn build_frame(
     f: &Frame,
     width: u16,
@@ -295,7 +286,19 @@ pub fn build_frame(
     sel: usize,
     overlay: crate::ui::overlay::Overlay,
 ) -> String {
-    let c = Caps::detect();
+    // The environment does not change while Mirage runs: detected once.
+    static CAPS: std::sync::LazyLock<Caps> = std::sync::LazyLock::new(Caps::detect);
+    build_frame_with(*CAPS, f, width, view, sel, overlay)
+}
+
+fn build_frame_with(
+    c: Caps,
+    f: &Frame,
+    width: u16,
+    view: View,
+    sel: usize,
+    overlay: crate::ui::overlay::Overlay,
+) -> String {
     let b = box_set(c.utf8);
 
     // Too-small terminal: don't run the layout math on a degenerate size - show
@@ -329,10 +332,15 @@ pub fn build_frame(
         s.push_str(left);
         match label {
             Some(lbl) => {
-                let lbl = format!("{} {} ", b.h, lbl);
-                let lblw = dwidth(&lbl);
+                // The label may carry colours: measure and cut it by visible
+                // cells, so a long torrent name never pushes the border out
+                // and an escape is never cut in half.
+                let (lbl, lbl_w) = clamp_visible(lbl, inner.saturating_sub(3), c.color);
+                s.push_str(b.h);
+                s.push(' ');
                 s.push_str(&lbl);
-                for _ in 0..inner.saturating_sub(lblw) {
+                s.push(' ');
+                for _ in 0..inner.saturating_sub(lbl_w + 3) {
                     s.push_str(b.h);
                 }
             }
@@ -384,7 +392,12 @@ pub fn build_frame(
         // so the 0.25/0.50 sub-unity steps read exactly. The fill computation
         // below subtracts dwidth(&right), so the wider segment is auto-accounted.
         let mult = crate::torrent::speed_multiplier();
-        let right = format!(" x{mult:.2} {spin} {uptime} ");
+        let paused = crate::control::is_paused();
+        let right = if paused {
+            format!(" PAUSED  x{mult:.2} {spin} {uptime} ")
+        } else {
+            format!(" x{mult:.2} {spin} {uptime} ")
+        };
         // inner cells consumed by title + right; the rest is horizontal fill.
         let fill = inner.saturating_sub(dwidth(title) + dwidth(&right));
         let mut top = String::new();
@@ -392,7 +405,7 @@ pub fn build_frame(
         top.push_str(b.tl);
         top.push_str(c.reset());
         top.push_str(&c_header(&c));
-        top.push_str(BOLD_if(c.color));
+        top.push_str(bold_if(c.color));
         top.push_str(title);
         top.push_str(c.reset());
         top.push_str(&c_dim(&c));
@@ -400,7 +413,7 @@ pub fn build_frame(
             top.push_str(b.h);
         }
         top.push_str(c.reset());
-        top.push_str(&c_header(&c));
+        top.push_str(&if paused { c_err(&c) } else { c_header(&c) });
         top.push_str(&right);
         top.push_str(c.reset());
         top.push_str(&c_dim(&c));
@@ -412,19 +425,11 @@ pub fn build_frame(
     }
 
     // ---- tab strip ----------------------------------------------------------
-    // "[1]dash [2]tor … [9]cfg [0]rto" - active label in header color, rest dim.
-    // Tab 10 (index 9) uses key "0" not "10" so it stays a single digit. On a
-    // narrow terminal fall back to bare digits "[1][2]…[0]".
+    // "[1]torrents [2]speeds [3]ratio [4]settings", the active tab highlighted;
+    // bare "[1][2][3][4]" on a narrow terminal.
     {
         let active_idx = view as usize;
-        // Label for tab i: digit is (i+1) for tabs 0-8, "0" for tab 9 (Ratio).
-        let tab_key = |i: usize| -> String {
-            if i == 9 {
-                "0".into()
-            } else {
-                (i + 1).to_string()
-            }
-        };
+        let tab_key = |i: usize| (i + 1).to_string();
         let full_w: usize = TAB_LABELS
             .iter()
             .enumerate()
@@ -438,7 +443,7 @@ pub fn build_frame(
                 let col = if on { c_header(&c) } else { c_dim(&c) };
                 strip.push_str(&col);
                 if on {
-                    strip.push_str(BOLD_if(c.color));
+                    strip.push_str(bold_if(c.color));
                 }
                 strip.push_str(&format!(" [{}]{} ", tab_key(i), lbl));
                 strip.push_str(c.reset());
@@ -449,7 +454,7 @@ pub fn build_frame(
                 let col = if on { c_header(&c) } else { c_dim(&c) };
                 strip.push_str(&col);
                 if on {
-                    strip.push_str(BOLD_if(c.color));
+                    strip.push_str(bold_if(c.color));
                 }
                 strip.push_str(&format!("[{}]", tab_key(i)));
                 strip.push_str(c.reset());
@@ -474,33 +479,33 @@ pub fn build_frame(
     use crate::ui::overlay::Overlay;
     match overlay {
         Overlay::Help => build_help(&mut out, &c, inner, f.term_h, &line),
-        Overlay::Palette => build_palette(&mut out, &c, inner, f.term_h, &line),
         Overlay::Detail => build_detail(&mut out, f, &c, &b, inner, &line, &rule),
         Overlay::ConfirmRemove => build_confirm_remove(&mut out, f, &c, &b, inner, &line, &rule),
         Overlay::Plausibility => build_plausibility(&mut out, f, &c, inner, f.term_h, &line),
         Overlay::None => match view {
-            View::Dashboard => build_dash(&mut out, f, &c, &b, inner, sel, &line, &rule),
-            View::Torrents => build_tor(&mut out, f, &c, &b, inner, sel, &line, &rule),
-            View::Trackers => build_trk(&mut out, f, &c, inner, sel, f.term_h, &line),
+            View::Torrents => build_dash(&mut out, f, &c, &b, inner, sel, &line, &rule),
             View::Speeds => build_spd(&mut out, f, &c, &b, inner, sel, &line, &rule),
-            View::Client => build_cli(&mut out, f, &c, &b, inner, &line, &rule),
-            View::Schedule => build_sch(&mut out, f, &c, &b, inner, &line, &rule),
-            View::Network => build_net(&c, inner, &mut out, &line),
-            View::Logs => build_log(&mut out, f, &c, inner, &line),
-            View::Config => build_cfg(&c, &b, inner, &mut out, &line, &rule),
             View::Ratio => build_ratio(&mut out, f, &c, inner, &line),
+            View::Settings => build_settings(&mut out, f, &c, &b, inner, &line, &rule),
         },
     }
 
-    // ---- fill to the window bottom ------------------------------------------
-    // Every view pads with blank bordered rows so the footer + bottom border
-    // always anchor to the last terminal row (no empty rows below the box). The
-    // footer below is 3 rows (rule + totals + bottom border).
+    // ---- fit the window -----------------------------------------------------
+    // The footer takes the last 3 rows (rule + totals + bottom border). A
+    // shorter body is padded with blank bordered rows so the footer anchors to
+    // the last terminal row; a taller one is cut at a row boundary, so no view
+    // can ever push the frame off the screen.
     {
-        let emitted = out.matches("\r\n").count();
         let target = f.term_h.saturating_sub(3);
-        for _ in emitted..target {
-            line(&mut out, "", 0);
+        let emitted = out.matches("\r\n").count();
+        if emitted > target {
+            if let Some((end, _)) = out.match_indices("\r\n").nth(target.saturating_sub(1)) {
+                out.truncate(end + 2);
+            }
+        } else {
+            for _ in emitted..target {
+                line(&mut out, "", 0);
+            }
         }
     }
 
@@ -543,7 +548,7 @@ pub fn build_frame(
         );
         let mut txt = format!(
             "{bold}{n}{r} torrent{plural}   {ok}↑ total {tot}{r}   {warn}up {spd}/s{r}   {err}{mark}",
-            bold = BOLD_if(c.color),
+            bold = bold_if(c.color),
             r = c.reset(),
             n = n,
             plural = if n == 1 { "" } else { "s" },
@@ -554,7 +559,7 @@ pub fn build_frame(
             err = err_span,
             mark = mark_span,
         );
-        // Right-aligned hint. When celebrating a ratio milestone (F1.3) the
+        // Right-aligned hint. When celebrating a ratio milestone the
         // hint is replaced by a festive label; the spinner's parity provides the
         // blink - `build_frame` stays deterministic for a given Frame snapshot.
         let (hint, hint_vis): (String, usize) = if f.celebrate && f.spinner.is_multiple_of(2) {
@@ -562,7 +567,7 @@ pub fn build_frame(
             let vis = dwidth(&lbl);
             (format!("{}{lbl}{}", c_warn(&c), c.reset()), vis)
         } else {
-            let lbl = "←→ tabs · : cmds · ? help · q quit";
+            let lbl = "←→ tabs · ? help · q quit";
             (lbl.to_string(), dwidth(lbl))
         };
         let avail = inner.saturating_sub(2);
@@ -646,7 +651,7 @@ fn kv_row(out: &mut String, c: &Caps, inner: usize, line: &Line, key: &str, val:
     line(out, &txt, vis);
 }
 
-// ---- [1] dash : the original dashboard body, kept byte-identical -----------
+// ---- [1] torrents : the torrent list and the event feed -----------------------
 #[allow(clippy::too_many_arguments)]
 fn build_dash(
     out: &mut String,
@@ -664,10 +669,10 @@ fn build_dash(
             Some(cl) => {
                 let peer = truncate(&cl.peer_id, 22, c.utf8);
                 let txt = format!(
-                    "{lab}client{r} {bold}{name}{r}   {lab}peer{r} {peer}   {lab}key{r} {key:#010x}",
+                    "{lab}client{r} {bold}{name}{r}   {lab}peer{r} {peer}   {lab}key{r} {key:08X}",
                     lab = c_dim(c),
                     r = c.reset(),
-                    bold = BOLD_if(c.color),
+                    bold = bold_if(c.color),
                     name = cl.name,
                     peer = peer,
                     key = cl.key,
@@ -677,7 +682,7 @@ fn build_dash(
                     + dwidth("   peer ")
                     + dwidth(&peer)
                     + dwidth("   key ")
-                    + dwidth(&format!("{:#010x}", cl.key));
+                    + 8;
                 (txt, vis.min(inner.saturating_sub(2)))
             }
             None => {
@@ -697,14 +702,14 @@ fn build_dash(
     // default tab tells the user what to do next.
     if f.rows.is_empty() {
         let dir = crate::CONFIG.load().torrent_dir.display().to_string();
-        let dir = truncate(&dir, inner.saturating_sub(28), c.utf8);
+        let dir = truncate(&dir, inner.saturating_sub(48), c.utf8);
         line(out, "", 0);
         line(
             out,
             &format!(
                 "{cy}{bold} No torrents yet.{r}",
                 cy = c_header(c),
-                bold = BOLD_if(c.color),
+                bold = bold_if(c.color),
                 r = c.reset()
             ),
             dwidth(" No torrents yet."),
@@ -712,23 +717,23 @@ fn build_dash(
         line(
             out,
             &format!(
-                "{d} Drop a .torrent into {r}{cy}{dir}{r}{d} to start.{r}",
+                "{d} Drop .torrent files on this window, or into {r}{cy}{dir}{r}",
                 d = c_dim(c),
                 cy = c_header(c),
                 r = c.reset(),
                 dir = dir,
             ),
-            dwidth(" Drop a .torrent into ") + dwidth(&dir) + dwidth(" to start."),
+            0,
         );
         line(
             out,
             &format!(
-                "{d} Press {r}{cy}?{r}{d} for keys, {r}{cy}:{r}{d} for commands.{r}",
+                "{d} Press {r}{cy}?{r}{d} for keys.{r}",
                 d = c_dim(c),
                 cy = c_header(c),
                 r = c.reset(),
             ),
-            dwidth(" Press ? for keys, : for commands."),
+            0,
         );
         return;
     }
@@ -760,7 +765,7 @@ fn build_dash(
     }
 
     let n = f.rows.len();
-    let visible = n.min(MAX_VISIBLE_ROWS);
+    let (visible, more) = dash_rows(f.term_h, n);
     for (i, tv) in f.rows.iter().take(visible).enumerate() {
         let (content, vis) = render_torrent_row(tv, c, inner, f.frame_peak_speed);
         emit_row(
@@ -774,12 +779,13 @@ fn build_dash(
             f.marked.contains(&tv.info_hash),
         );
     }
-    if n > MAX_VISIBLE_ROWS {
-        let more = format!("{}(+{} more)…{}", c_dim(c), n - MAX_VISIBLE_ROWS, c.reset());
+    if more {
+        let hidden = n - visible;
+        let text = format!("(+{hidden} more)…");
         line(
             out,
-            &more,
-            dwidth(&format!("(+{} more)…", n - MAX_VISIBLE_ROWS)),
+            &format!("{}{text}{}", c_dim(c), c.reset()),
+            dwidth(&text),
         );
     }
 
@@ -791,7 +797,6 @@ fn build_dash(
         let (content, vis) = render_event_row(ev, c, inner);
         line(out, &content, vis);
     }
-    let _ = f.feed_cap;
 }
 
 // ---- ? : help overlay (full keymap) ---------------------------------------
@@ -803,49 +808,44 @@ fn build_help(out: &mut String, c: &Caps, inner: usize, term_h: usize, line: &Li
     type Section = (&'static str, &'static [(&'static str, &'static str)]);
     const SECTIONS: &[Section] = &[
         (
-            "navigation",
-            &[
-                ("1-9 / 0", "jump to tab (0 = ratio graph)"),
-                ("← → / h l", "previous / next tab"),
-                ("↑ ↓ / k j", "[list] row · [spd] setting"),
-                ("↑ ↓", "upload multiplier (non-list)"),
-                ("Enter", "open detail card for selected"),
-                ("Esc", "back to dashboard / close overlay"),
-            ],
-        ),
-        (
-            "actions",
-            &[
-                ("p", "pause / resume all uploads"),
-                ("r", "resume all uploads"),
-                ("f", "force-announce selected/marked"),
-                ("x", "remove selected/marked (y/Esc)"),
-                ("Space", "toggle mark on selected row"),
-                ("a / A", "mark all visible / clear marks"),
-                ("e", "export snapshot to JSON (+ clip)"),
-                ("+ -", "edit setting on the Speeds tab"),
-            ],
-        ),
-        (
-            "overlays",
-            &[
-                (":", "command palette (fuzzy search)"),
-                ("i / w", "[detail] info / wire sub-tab"),
-            ],
-        ),
-        (
             "tabs",
             &[
-                ("k", "[cli] re-init client (new key)"),
-                ("s", "[cfg] save config.toml"),
-                ("g", "[trk] per-torrent / by-tracker"),
+                ("1 2 3 4", "jump to a tab"),
+                ("← → / h l", "previous / next tab"),
+                ("Esc", "back to torrents / close a card"),
+            ],
+        ),
+        (
+            "torrents",
+            &[
+                ("↑ ↓ / k j", "select a torrent"),
+                ("Enter", "detail card (i info, w wire)"),
+                ("f", "announce now (selected/marked)"),
+                ("x", "remove: file to removed/ (y/Esc)"),
+                ("Space", "mark · a all · A none"),
+            ],
+        ),
+        (
+            "upload",
+            &[
+                ("p / r", "pause or resume all uploads"),
+                ("↑ ↓", "multiplier (ratio, settings)"),
+                ("+ -", "[speeds] edit the selected row"),
+            ],
+        ),
+        (
+            "settings",
+            &[
+                ("k", "new client key and peer id"),
+                ("s", "save config.toml"),
             ],
         ),
         (
             "session",
             &[
-                ("?", "toggle this help"),
-                ("!", "toggle the plausibility linter"),
+                ("e", "export the session to JSON"),
+                ("!", "plausibility linter"),
+                ("?", "this help"),
                 ("q / ^C", "quit (announces stopped)"),
             ],
         ),
@@ -1047,280 +1047,122 @@ fn emit_row(
     line(out, &row, (SEL_GUTTER + vis).min(inner.saturating_sub(2)));
 }
 
-// ---- [2] tor : full torrent list with state ------------------------------
-#[allow(clippy::too_many_arguments)]
-fn build_tor(
+// ---- [4] settings : emulated client, network, config file --------------------
+fn build_settings(
     out: &mut String,
     f: &Frame,
     c: &Caps,
     b: &Box,
     inner: usize,
-    sel: usize,
     line: &Line,
     rule: &Rule,
 ) {
-    // column header
-    let hdr = format!(
-        "{d}  {num:>3} {name:<22}{state:<9}{s:>5}{l:>5} {up}{r}",
-        d = c_dim(c),
-        r = c.reset(),
-        num = "#",
-        name = "NAME",
-        state = "STATE",
-        s = "S",
-        l = "L",
-        up = "UPLOAD",
+    let cfg = crate::CONFIG.load();
+    rule_line(out, c, b, rule, Some("emulated client"));
+    match &f.client {
+        Some(cl) => {
+            kv_row(out, c, inner, line, "client", &cl.name, &c_ok(c));
+            kv_row(out, c, inner, line, "peer_id", &cl.peer_id, &c_dim(c));
+            kv_row(out, c, inner, line, "user-agent", &cl.user_agent, &c_dim(c));
+            kv_row(
+                out,
+                c,
+                inner,
+                line,
+                "key",
+                &format!("{:08X}", cl.key),
+                &c_dim(c),
+            );
+            // The announce exactly as sent, torrent-specific values as `…`,
+            // wrapped between parameters.
+            let get = format!("GET /announce{}", cl.sample_query);
+            for text in wrap_query(&get, inner.saturating_sub(4).max(10)) {
+                line(
+                    out,
+                    &format!("{d} {text}{r}", d = c_dim(c), r = c.reset()),
+                    0,
+                );
+            }
+        }
+        None => line(
+            out,
+            &format!("{} waiting for client…{}", c_dim(c), c.reset()),
+            0,
+        ),
+    }
+    rule_line(out, c, b, rule, Some("network"));
+    kv_row(
+        out,
+        c,
+        inner,
+        line,
+        "port",
+        &cfg.port.to_string(),
+        &c_warn(c),
     );
-    line(out, &hdr, inner.saturating_sub(2));
-
-    // Cap visible rows: header(1) + rule(1) + help(1) + footer(3) = 6 fixed lines
-    let visible = f
-        .rows
-        .len()
-        .min(MAX_VISIBLE_ROWS)
-        .min(f.term_h.saturating_sub(6));
-    for (i, tv) in f.rows.iter().take(visible).enumerate() {
-        let dot = dot_span(tv, c);
-        let name = truncate(&tv.name, 21, c.utf8);
-        let state = if tv.downloading {
-            format!("DL{}%", tv.dl_percent)
-        } else if tv.error_count > 0 {
-            "error".to_string()
-        } else {
-            "seed".to_string()
-        };
-        let body = format!(
-            "{d}{num:>3}{r} {dot} {name:<21}{d}{state:<9}{r}{ok}{s:>5}{r}{lc}{l:>5}{r}{d} {up:>8}{r}",
+    kv_row(
+        out,
+        c,
+        inner,
+        line,
+        "torrents",
+        &home_relative(&cfg.torrent_dir),
+        &c_header(c),
+    );
+    let stats = cfg
+        .output_stats
+        .as_deref()
+        .map_or_else(|| String::from("off"), home_relative);
+    kv_row(out, c, inner, line, "stats file", &stats, &c_dim(c));
+    rule_line(out, c, b, rule, Some("config file"));
+    let path = crate::config::path()
+        .map(std::path::Path::to_path_buf)
+        .or_else(crate::config::default_path)
+        .map_or_else(|| String::from("(none)"), |p| home_relative(&p));
+    kv_row(out, c, inner, line, "path", &path, &c_dim(c));
+    line(
+        out,
+        &format!(
+            "{cy} k {r}{d}new client key   {r}{cy}s {r}{d}save config{r}",
+            cy = c_header(c),
             d = c_dim(c),
-            r = c.reset(),
-            num = i + 1,
-            dot = dot,
-            name = name,
-            state = state,
-            ok = c_ok(c),
-            s = tv.seeders,
-            lc = if tv.leechers > 0 { c_ok(c) } else { c_dim(c) },
-            l = tv.leechers,
-            up = format_bytes_u64(tv.uploaded),
-        );
-        let vis = 3 + 1 + 2 + dwidth(&name) + 9 + 5 + 5 + 1 + 8;
-        emit_row(
-            out,
-            c,
-            inner,
-            line,
-            &body,
-            vis.min(inner.saturating_sub(2)),
-            i == sel,
-            f.marked.contains(&tv.info_hash),
-        );
-    }
-    if f.rows.len() > visible {
-        let more = format!(
-            "{}(+{} more)…{}",
-            c_dim(c),
-            f.rows.len() - visible,
-            c.reset()
-        );
-        line(
-            out,
-            &more,
-            dwidth(&format!("(+{} more)…", f.rows.len() - visible)),
-        );
-    }
-
-    rule_line(out, c, b, rule, None);
-    let help = format!(
-        "{cy}f{r} force   {rd}x{r} remove   {cy}p{r} pause all   {cy}?{r} help",
-        cy = c_header(c),
-        rd = c_err(c),
-        r = c.reset(),
-    );
-    line(
-        out,
-        &help,
-        dwidth("f force   x remove   p pause all   ? help"),
+            r = c.reset()
+        ),
+        0,
     );
 }
 
-// ---- [3] trk : per-torrent trackers --------------------------------------
-fn build_trk(
-    out: &mut String,
-    f: &Frame,
-    c: &Caps,
-    inner: usize,
-    sel: usize,
-    term_h: usize,
-    line: &Line,
-) {
-    if f.trk_aggregated {
-        build_trk_aggregated(out, f, c, inner, term_h, line);
-        return;
+/// Split a URL query into lines of at most `width` cells, breaking after a
+/// `&` when one is in reach, mid-parameter only when a parameter is longer
+/// than a line.
+fn wrap_query(query: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for part in query.split_inclusive('&') {
+        if !current.is_empty() && dwidth(&current) + dwidth(part) > width {
+            lines.push(std::mem::take(&mut current));
+        }
+        current.push_str(part);
+        while dwidth(&current) > width {
+            let head: String = current.chars().take(width).collect();
+            current = current.chars().skip(width).collect();
+            lines.push(head);
+        }
     }
-    let hdr = format!(
-        "{d} per-torrent trackers (snapshot) - g: by tracker{r}",
-        d = c_dim(c),
-        r = c.reset()
-    );
-    line(
-        out,
-        &hdr,
-        dwidth(" per-torrent trackers (snapshot) - g: by tracker"),
-    );
-    // header(1) + footer(3) = 4 fixed; cap same as dash
-    let visible = f
-        .rows
-        .len()
-        .min(MAX_VISIBLE_ROWS)
-        .min(term_h.saturating_sub(4));
-    for (i, tv) in f.rows.iter().take(visible).enumerate() {
-        let dot = dot_span(tv, c);
-        let url = tv
-            .urls
-            .first()
-            .map(|u| u.as_str())
-            .unwrap_or("(no tracker)");
-        let host = url
-            .split("://")
-            .nth(1)
-            .unwrap_or(url)
-            .split('/')
-            .next()
-            .unwrap_or(url);
-        let name = truncate(&tv.name, 26, c.utf8);
-        let body = format!(
-            "{dot} {cy}{name:<26}{r} {host}  {ok}S{s} L{l}{r}",
-            dot = dot,
-            cy = c_header(c),
-            name = name,
-            r = c.reset(),
-            host = host,
-            ok = c_ok(c),
-            s = tv.seeders,
-            l = tv.leechers,
-        );
-        let vis =
-            2 + 26 + 1 + dwidth(host) + 2 + dwidth(&format!("S{} L{}", tv.seeders, tv.leechers));
-        emit_row(
-            out,
-            c,
-            inner,
-            line,
-            &body,
-            vis.min(inner.saturating_sub(2)),
-            i == sel,
-            f.marked.contains(&tv.info_hash),
-        );
+    if !current.is_empty() {
+        lines.push(current);
     }
-    if f.rows.len() > visible {
-        let more = format!(
-            "{}(+{} more)…{}",
-            c_dim(c),
-            f.rows.len() - visible,
-            c.reset()
-        );
-        line(
-            out,
-            &more,
-            dwidth(&format!("(+{} more)…", f.rows.len() - visible)),
-        );
-    }
+    lines
 }
 
-// Aggregated-by-host Trackers view (`g` toggle). One row per tracker host with
-// summed torrents, upload total, instantaneous speed, S/L and error count.
-fn build_trk_aggregated(
-    out: &mut String,
-    f: &Frame,
-    c: &Caps,
-    inner: usize,
-    term_h: usize,
-    line: &Line,
-) {
-    let hdr = format!(
-        "{d} trackers by host ({n}) - g: per torrent{r}",
-        d = c_dim(c),
-        n = f.tracker_aggs.len(),
-        r = c.reset()
-    );
-    line(
-        out,
-        &hdr,
-        dwidth(&format!(
-            " trackers by host ({}) - g: per torrent",
-            f.tracker_aggs.len()
-        )),
-    );
-    let visible = f
-        .tracker_aggs
-        .len()
-        .min(MAX_VISIBLE_ROWS)
-        .min(term_h.saturating_sub(4));
-    for agg in f.tracker_aggs.iter().take(visible) {
-        // A host with any error torrent gets a warning dot, otherwise an ok dot.
-        let dot = if agg.errors > 0 { c_warn(c) } else { c_ok(c) };
-        let host = truncate(&agg.host, 28, c.utf8);
-        let up = crate::utils::format_bytes_u64(agg.uploaded);
-        let spd = crate::utils::format_bytes(agg.up_speed.min(u32::MAX as u64) as u32);
-        let err = if agg.errors > 0 {
-            format!(
-                "  {w}{e} err{r}",
-                w = c_warn(c),
-                e = agg.errors,
-                r = c.reset()
-            )
-        } else {
-            String::new()
-        };
-        let body = format!(
-            "{dot}●{r} {cy}{host:<28}{r} {n:>2}t  ↑{up:>9}  {spd:>9}/s  {ok}S{s} L{l}{r}{err}",
-            dot = dot,
-            cy = c_header(c),
-            host = host,
-            r = c.reset(),
-            n = agg.torrents,
-            up = up,
-            spd = spd,
-            ok = c_ok(c),
-            s = agg.seeders,
-            l = agg.leechers,
-            err = err,
-        );
-        let plain = format!(
-            "● {host:<28} {n:>2}t  ↑{up:>9}  {spd:>9}/s  S{s} L{l}{err}",
-            host = host,
-            n = agg.torrents,
-            up = up,
-            spd = spd,
-            s = agg.seeders,
-            l = agg.leechers,
-            err = if agg.errors > 0 {
-                format!("  {} err", agg.errors)
-            } else {
-                String::new()
-            },
-        );
-        line(out, &body, dwidth(&plain).min(inner.saturating_sub(2)));
-    }
-    if f.tracker_aggs.len() > visible {
-        let more = format!(
-            "{}(+{} more)…{}",
-            c_dim(c),
-            f.tracker_aggs.len() - visible,
-            c.reset()
-        );
-        line(
-            out,
-            &more,
-            dwidth(&format!("(+{} more)…", f.tracker_aggs.len() - visible)),
-        );
-    }
-    if f.tracker_aggs.is_empty() {
-        line(
-            out,
-            &format!("{d} (no trackers yet){r}", d = c_dim(c), r = c.reset()),
-            dwidth(" (no trackers yet)"),
-        );
+/// A path with the home directory shown as `~`.
+fn home_relative(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && text.starts_with(&home) => {
+            format!("~{}", &text[home.len()..])
+        }
+        _ => text,
     }
 }
 
@@ -1424,292 +1266,6 @@ fn build_spd(
     line(out, &txt, vis.min(inner.saturating_sub(2)));
 }
 
-// ---- [5] cli : client identity + what the tracker sees --------------------
-fn build_cli(
-    out: &mut String,
-    f: &Frame,
-    c: &Caps,
-    b: &Box,
-    inner: usize,
-    line: &Line,
-    rule: &Rule,
-) {
-    let cfg = crate::CONFIG.load();
-    if let Some(cl) = &f.client {
-        kv_row(out, c, inner, line, "client", &cl.name, c.reset());
-        kv_row(out, c, inner, line, "peer_id", &cl.peer_id, &c_dim(c));
-        kv_row(out, c, inner, line, "user-agent", &cl.user_agent, &c_dim(c));
-        kv_row(
-            out,
-            c,
-            inner,
-            line,
-            "key",
-            &format!("{:#010x}", cl.key),
-            &c_dim(c),
-        );
-        kv_row(
-            out,
-            c,
-            inner,
-            line,
-            "download phase",
-            "on (leech → completed → seed)",
-            &c_ok(c),
-        );
-        rule_line(out, c, b, rule, Some("what the tracker sees"));
-        let get = format!(
-            "{d} GET /announce?peer_id={pid}&numwant={nw}&key={key:#010x}&event=started{r}",
-            d = c_dim(c),
-            pid = cl.peer_id,
-            nw = cfg.numwant.unwrap_or(80),
-            key = cl.key,
-            r = c.reset(),
-        );
-        line(out, &get, inner.saturating_sub(2));
-        let help = format!(
-            "{cy} k {r}{d}re-init client (new key){r}",
-            cy = c_header(c),
-            d = c_dim(c),
-            r = c.reset()
-        );
-        line(out, &help, dwidth(" k re-init client (new key)"));
-    } else {
-        line(
-            out,
-            &format!("{}waiting for client…{}", c_dim(c), c.reset()),
-            dwidth("waiting for client…"),
-        );
-    }
-}
-
-// ---- [6] sch : next-announce ledger + global pause (F3.3) ------------------
-fn build_sch(
-    out: &mut String,
-    f: &Frame,
-    c: &Caps,
-    b: &Box,
-    inner: usize,
-    line: &Line,
-    rule: &Rule,
-) {
-    use crate::torrent::ScheduleReason;
-
-    // Global pause state stays at the top - it gates the whole schedule.
-    let paused = crate::control::is_paused();
-    let state = if paused {
-        format!("{rd}[ ] paused{r}", rd = c_err(c), r = c.reset())
-    } else {
-        format!("{ok}[x] running{r}", ok = c_ok(c), r = c.reset())
-    };
-    let txt = format!(
-        "{d} global       {r}{state}{d}   (p to toggle){r}",
-        d = c_dim(c),
-        r = c.reset(),
-        state = state,
-    );
-    let vis = dwidth(" global       ")
-        + dwidth(if paused { "[ ] paused" } else { "[x] running" })
-        + dwidth("   (p to toggle)");
-    line(out, &txt, vis.min(inner.saturating_sub(2)));
-
-    rule_line(out, c, b, rule, Some("next announce"));
-
-    if f.rows.is_empty() {
-        line(
-            out,
-            &format!(
-                "{d} (no torrents - add a .torrent to the watch dir){r}",
-                d = c_dim(c),
-                r = c.reset()
-            ),
-            dwidth(" (no torrents - add a .torrent to the watch dir)"),
-        );
-        return;
-    }
-
-    // Order by time-to-announce so the next firing is always on top. Skip the
-    // busy (mid-announce) placeholder rows - their fields are zeroed sentinels.
-    let mut order: Vec<&TorrentView> = f.rows.iter().filter(|t| !t.busy).collect();
-    order.sort_by_key(|t| t.secs_to_announce);
-
-    // Column widths: name | MM:SS | bar | reason. Reuse the table helpers so the
-    // ledger lines up with the dashboard's notion of "bar width".
-    let body = inner.saturating_sub(2);
-    let bar_w = bar_width(body).min(10);
-    let reason_w = 8; // widest label "interval"
-    let nxt_w = 6;
-    // name gets whatever is left after the fixed columns + 3 separators.
-    let name_w = body
-        .saturating_sub(nxt_w + 1 + bar_w + 1 + reason_w + 3)
-        .clamp(8, 40);
-
-    for tv in order.iter().take(MAX_VISIBLE_ROWS) {
-        let name = truncate(&tv.name, name_w, c.utf8);
-        let nxt = fmt_mmss(tv.secs_to_announce);
-        // Countdown bar fills as the interval elapses (elapsed / interval).
-        let bar = progress_bar(
-            tv.interval.saturating_sub(tv.secs_to_announce),
-            tv.interval.max(1),
-            bar_w,
-            c,
-        );
-        let reason = ScheduleReason::from_u8(tv.schedule_reason).label();
-        let row = format!(
-            "{d} {name:<name_w$} {warn}{nxt:>nxt_w$}{r} {bar} {d}{reason}{r}",
-            d = c_dim(c),
-            warn = c_warn(c),
-            r = c.reset(),
-            name = name,
-            name_w = name_w,
-            nxt = nxt,
-            nxt_w = nxt_w,
-            bar = bar,
-            reason = reason,
-        );
-        let vis = 1 + name_w + 1 + nxt_w + 1 + bar_w + 1 + dwidth(reason);
-        line(out, &row, vis.min(body));
-    }
-    let extra = order.len().saturating_sub(MAX_VISIBLE_ROWS);
-    if extra > 0 {
-        line(
-            out,
-            &format!("{d} (+{extra} more)…{r}", d = c_dim(c), r = c.reset()),
-            dwidth(&format!(" (+{extra} more)…")),
-        );
-    }
-}
-
-// ---- [7] net : network settings -------------------------------------------
-fn build_net(c: &Caps, inner: usize, out: &mut String, line: &Line) {
-    let cfg = crate::CONFIG.load();
-    kv_row(
-        out,
-        c,
-        inner,
-        line,
-        "port",
-        &cfg.port.to_string(),
-        &c_warn(c),
-    );
-    kv_row(
-        out,
-        c,
-        inner,
-        line,
-        "numwant",
-        &cfg.numwant.unwrap_or(80).to_string(),
-        &c_warn(c),
-    );
-    kv_row(
-        out,
-        c,
-        inner,
-        line,
-        "torrent dir",
-        &cfg.torrent_dir.display().to_string(),
-        &c_dim(c),
-    );
-    kv_row(
-        out,
-        c,
-        inner,
-        line,
-        "pid file",
-        if cfg.use_pid_file { "on" } else { "off" },
-        &c_dim(c),
-    );
-}
-
-// ---- [8] log : the in-process event ring (tracing is off in TUI mode) ------
-fn build_log(out: &mut String, f: &Frame, c: &Caps, inner: usize, line: &Line) {
-    if f.feed.is_empty() {
-        line(
-            out,
-            &format!(
-                "{d} (no events yet - they appear here as the engine runs){r}",
-                d = c_dim(c),
-                r = c.reset()
-            ),
-            dwidth(" (no events yet - they appear here as the engine runs)"),
-        );
-    }
-    for ev in f.feed.iter() {
-        let (content, vis) = render_event_row(ev, c, inner);
-        line(out, &content, vis);
-    }
-}
-
-// ---- [9] cfg : config.toml mirror -----------------------------------------
-fn build_cfg(c: &Caps, b: &Box, inner: usize, out: &mut String, line: &Line, rule: &Rule) {
-    let cfg = crate::CONFIG.load();
-    rule_line(out, c, b, rule, Some("config.toml"));
-    let kvc = |out: &mut String, k: &str, v: &str, col: &str| {
-        let txt = format!(
-            "{d} {k:>18} = {r}{col}{v}{r}",
-            d = c_dim(c),
-            k = k,
-            r = c.reset(),
-            col = col,
-            v = v,
-        );
-        let vis = (1 + 18 + 3 + dwidth(v)).min(inner.saturating_sub(2));
-        line(out, &txt, vis);
-    };
-    kvc(out, "client", &format!("\"{}\"", cfg.client), &c_ok(c));
-    kvc(out, "port", &cfg.port.to_string(), &c_warn(c));
-    kvc(
-        out,
-        "min_upload_rate",
-        &cfg.min_upload_rate.to_string(),
-        &c_warn(c),
-    );
-    kvc(
-        out,
-        "max_upload_rate",
-        &cfg.max_upload_rate.to_string(),
-        &c_warn(c),
-    );
-    kvc(
-        out,
-        "min_download_rate",
-        &cfg.min_download_rate.to_string(),
-        &c_warn(c),
-    );
-    kvc(
-        out,
-        "max_download_rate",
-        &cfg.max_download_rate.to_string(),
-        &c_warn(c),
-    );
-    kvc(
-        out,
-        "numwant",
-        &cfg.numwant.unwrap_or(80).to_string(),
-        &c_warn(c),
-    );
-    let help = format!(
-        "{cy} s {r}{d}save config.toml{r}",
-        cy = c_header(c),
-        d = c_dim(c),
-        r = c.reset()
-    );
-    line(out, &help, dwidth(" s save config.toml"));
-}
-
-/// Colored status dot for a torrent (matches render_torrent_row's logic).
-fn dot_span(tv: &TorrentView, c: &Caps) -> String {
-    if tv.error_count > 0 {
-        format!("{}●{}", c_err(c), c.reset())
-    } else if tv.downloading {
-        format!("{}●{}", c_warn(c), c.reset())
-    } else if tv.up_speed > 0 {
-        format!("{}●{}", c_ok(c), c.reset())
-    } else {
-        format!("{}●{}", c_dim(c), c.reset())
-    }
-}
-
 /// Width of one torrent row's body - the bordered area (`inner-2`) minus the
 /// 2-cell selection gutter. Header and rows both size against this so columns
 /// line up exactly under the header.
@@ -1730,41 +1286,23 @@ fn render_torrent_row(
     let bar_w = bar_width(body_w);
     let name_w = name_col(body_w, bar_w);
 
-    if tv.busy {
-        let name = "(announcing…)";
-        let txt = format!(
-            "{d}{name:<name_w$} {s:>5} {l:>5} {up:>10} {tot:>11} {nxt:>6} {bar}{r}",
-            d = c_dim(c),
-            r = c.reset(),
-            name = name,
-            name_w = name_w,
-            s = "-",
-            l = "-",
-            up = "-",
-            tot = "-",
-            nxt = "-",
-            bar = progress_bar(0, 1, bar_w, c),
-        );
-        let vis = name_w + 1 + 5 + 1 + 5 + 1 + 10 + 1 + 11 + 1 + 6 + 1 + bar_w + 1;
-        return (txt, vis.min(body_w));
-    }
-
     // The name column total width is `name_w`, and the field starts with a
     // 1-cell dot + 1 space, so the name itself gets `name_w - 2` cells. (Earlier
     // this truncated to `name_w`, making truncated names 2 cells too wide and
     // shoving the S/L/… columns left of the header for short, untruncated names.)
     let name = truncate(&tv.name, name_w.saturating_sub(2), c.utf8);
-    let dot = if tv.error_count > 0 {
-        format!("{}●{}", c_err(c), c.reset())
+    let glyph = if c.utf8 { "●" } else { "*" };
+    let colour = if tv.error_count > 0 {
+        c_err(c)
     } else if tv.downloading {
         // Downloading => active (yellow), not idle.
-        format!("{}●{}", c_warn(c), c.reset())
+        c_warn(c)
     } else if tv.up_speed > 0 {
-        format!("{}●{}", c_ok(c), c.reset())
+        c_ok(c)
     } else {
-        format!("{}●{}", c_dim(c), c.reset())
+        c_dim(c)
     };
-    let dot_ascii = "* "; // visible width budget for the dot+space when colored we still use 1 cell glyph
+    let dot = format!("{colour}{glyph}{}", c.reset());
     // While downloading, show "DL NN%" instead of an upload speed (upload is 0).
     let speed = if tv.downloading {
         format!("DL {}%", tv.dl_percent)
@@ -1775,7 +1313,7 @@ fn render_torrent_row(
     };
     let nxt = fmt_mmss(tv.secs_to_announce);
     // While downloading, the bar shows download progress. While seeding it shows
-    // a colored SPEED METER (F1.2): this torrent's upload speed against the
+    // a colored SPEED METER: this torrent's upload speed against the
     // session-peak single-row speed, green when it's pulling its weight, dim when
     // idle. The next-announce countdown stays available numerically in the NEXT
     // column, so no information is lost by repurposing the bar.
@@ -1805,7 +1343,6 @@ fn render_torrent_row(
         nv = nxt,
         bar = bar,
     );
-    let _ = dot_ascii;
     let vis = name_w + 1 + 5 + 1 + 5 + 1 + 10 + 1 + 11 + 1 + 6 + 1 + bar_w + 1;
     (txt, vis.min(body_w))
 }
@@ -1818,13 +1355,11 @@ fn render_event_row(ev: &UiEvent, c: &Caps, inner: usize) -> (String, usize) {
         ev.kind.glyph_ascii()
     };
     let col = match ev.kind {
-        EventKind::ConnectOk
-        | EventKind::PeersUpdated
-        | EventKind::Added
-        | EventKind::Exported
-        | EventKind::GoalReached => c_ok(c),
+        EventKind::Done | EventKind::PeersUpdated | EventKind::Added | EventKind::Exported => {
+            c_ok(c)
+        }
         EventKind::UploadTick | EventKind::AnnounceSent | EventKind::Milestone => c_warn(c),
-        EventKind::ConnectFail | EventKind::Error => c_err(c),
+        EventKind::Error => c_err(c),
         EventKind::Removed => c_dim(c),
     };
     let name = truncate(&ev.torrent, 18, c.utf8);
@@ -1849,72 +1384,40 @@ fn render_event_row(ev: &UiEvent, c: &Caps, inner: usize) -> (String, usize) {
 
 /// Context-sensitive footer hint ladder for the current view/overlay, widest
 /// first. The footer picks the first entry that fits the remaining width, so the
-/// per-tab actions show on wide terminals and degrade to the global nav/quit
-/// hint (and finally "? q") when space runs out. Keeping the same tail on every
-/// ladder means the universal keys (`:` `?` `q`) never disappear before the
-/// tab-specific ones.
+/// per-tab actions show on wide terminals and degrade to the global help/quit
+/// hint (and finally "? q") when space runs out.
 fn footer_hints(view: View, overlay: crate::ui::overlay::Overlay) -> &'static [&'static str] {
     use crate::ui::overlay::Overlay;
     // Overlays own the screen, so hint at how to leave / drive them.
     match overlay {
-        Overlay::Help => {
-            return &["? / Esc close", "Esc close"];
-        }
-        Overlay::Palette => {
-            return &["↑↓ move · ⏎ run · Esc close", "⏎ run · Esc", "Esc"];
-        }
-        Overlay::Detail => {
-            return &["i info · w wire · Esc close", "Esc close", "Esc"];
-        }
-        Overlay::ConfirmRemove => {
-            return &["y confirm · Esc cancel", "y / Esc"];
-        }
-        Overlay::Plausibility => {
-            return &["! / Esc close", "Esc close", "Esc"];
-        }
+        Overlay::Help => return &["? / Esc close", "Esc close"],
+        Overlay::Detail => return &["i info · w wire · Esc close", "Esc close", "Esc"],
+        Overlay::ConfirmRemove => return &["y confirm · Esc cancel", "y / Esc"],
+        Overlay::Plausibility => return &["! / Esc close", "Esc close", "Esc"],
         Overlay::None => {}
     }
     match view {
-        View::Dashboard | View::Torrents | View::Trackers => &[
-            "↑↓ select · ⏎ detail · space mark · f force · x remove · : cmds · ? help · q quit",
-            "↑↓ select · ⏎ detail · f force · x remove · : cmds · ? help",
-            "↑↓ select · f force · x remove · : cmds · ? help",
-            "↑↓ · f · x · : cmds · ? help · q quit",
-            ": cmds · ? help · q quit",
+        View::Torrents => &[
+            "↑↓ select · ⏎ detail · space mark · f force · x remove · ? help · q quit",
+            "↑↓ select · ⏎ detail · f force · x remove · ? help",
+            "↑↓ · ⏎ · f · x · ? help · q quit",
             "? help · q quit",
             "? q",
         ],
         View::Speeds => &[
-            "↑↓ row · +/- edit · : cmds · ? help · q quit",
-            "↑↓ · +/- edit · : cmds · ? help",
-            ": cmds · ? help · q quit",
+            "↑↓ row · +/- edit · p pause · ? help · q quit",
+            "↑↓ · +/- edit · ? help",
             "? help · q quit",
             "? q",
         ],
-        View::Client => &[
-            "k re-init client · : cmds · ? help · q quit",
-            "k re-init · : cmds · ? help",
-            ": cmds · ? help · q quit",
+        View::Ratio => &[
+            "←→ tabs · ↑↓ multiplier · ? help · q quit",
             "? help · q quit",
             "? q",
         ],
-        View::Config => &[
-            "s save config · : cmds · ? help · q quit",
-            "s save · : cmds · ? help",
-            ": cmds · ? help · q quit",
-            "? help · q quit",
-            "? q",
-        ],
-        View::Schedule => &[
-            "p pause/resume · : cmds · ? help · q quit",
-            "p pause · : cmds · ? help",
-            ": cmds · ? help · q quit",
-            "? help · q quit",
-            "? q",
-        ],
-        View::Network | View::Logs | View::Ratio => &[
-            "←→ tabs · : cmds · ? help · q quit",
-            ": cmds · ? help · q quit",
+        View::Settings => &[
+            "k new client key · s save config · ? help · q quit",
+            "k new key · s save · ? help",
             "? help · q quit",
             "? q",
         ],
@@ -2027,227 +1530,11 @@ fn fmt_mmss(secs: u64) -> String {
     }
 }
 
-#[allow(non_snake_case)]
-fn BOLD_if(color: bool) -> &'static str {
+fn bold_if(color: bool) -> &'static str {
     if color { BOLD } else { "" }
 }
 
-// ---- [palette] fuzzy command palette overlay (F3.1) -------------------------
-
-/// All palette commands: (label used for matching, display label, key hint).
-const PALETTE_CMDS: &[(&str, &str, &str)] = &[
-    (
-        "force announce selected",
-        "force-announce selected torrent",
-        "[f]",
-    ),
-    ("remove selected torrent", "remove selected torrent", "[x]"),
-    (
-        "pause toggle all uploads",
-        "pause / resume all uploads",
-        "[p]",
-    ),
-    ("resume all uploads", "resume all uploads", "[r]"),
-    ("reinit client new key", "re-init client (new key)", "[k]"),
-    ("export snapshot json", "export snapshot to JSON", "[e]"),
-    ("save config toml", "save config.toml", "[s]"),
-    ("go to dashboard tab 1", "→ Dashboard tab", "[1]"),
-    ("go to torrents tab 2", "→ Torrents tab", "[2]"),
-    ("go to trackers tab 3", "→ Trackers tab", "[3]"),
-    ("go to speeds tab 4", "→ Speeds tab", "[4]"),
-    ("go to client tab 5", "→ Client tab", "[5]"),
-    ("go to schedule tab 6", "→ Schedule tab", "[6]"),
-    ("go to network tab 7", "→ Network tab", "[7]"),
-    ("go to logs tab 8", "→ Logs tab", "[8]"),
-    ("go to config tab 9", "→ Config tab", "[9]"),
-    ("go to ratio graph tab 0", "→ Ratio graph tab", "[0]"),
-    ("help overlay question mark", "toggle help overlay", "[?]"),
-    (
-        "detail open selected torrent enter",
-        "open detail card for selected",
-        "[Enter]",
-    ),
-];
-
-/// How many palette items match the current query (for key-thread navigation).
-/// Called from the key thread - reads a Mutex once, acceptable.
-pub fn palette_match_count() -> usize {
-    let q = crate::ui::overlay::palette_query();
-    if q.is_empty() {
-        return PALETTE_CMDS.len();
-    }
-    let ql = q.to_lowercase();
-    PALETTE_CMDS
-        .iter()
-        .filter(|(key, _, _)| key.contains(&*ql))
-        .count()
-}
-
-/// Execute the Nth visible palette item (called by the key thread on Enter).
-pub fn execute_palette_item(idx: usize, selected_hash: Option<[u8; 20]>) {
-    use crate::control::{self, Cmd};
-    let q = crate::ui::overlay::palette_query();
-    let items: Vec<usize> = if q.is_empty() {
-        (0..PALETTE_CMDS.len()).collect()
-    } else {
-        let ql = q.to_lowercase();
-        PALETTE_CMDS
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _, _))| key.contains(&*ql))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let Some(&cmd_idx) = items.get(idx) else {
-        return;
-    };
-    match cmd_idx {
-        0 => {
-            if let Some(h) = selected_hash {
-                control::send(Cmd::ForceAnnounce(h));
-            }
-        }
-        1 => {
-            // Route remove through the confirmation overlay, same as the `x`
-            // key, so the palette path is gated identically.
-            if let Some(h) = selected_hash {
-                crate::ui::overlay::open_confirm_remove(vec![h]);
-            }
-        }
-        2 => {
-            crate::control::toggle_paused();
-        }
-        3 => {
-            crate::control::set_paused(false);
-        }
-        4 => {
-            control::send(Cmd::ReinitClient);
-        }
-        5 => {
-            control::send(Cmd::ExportSnapshot);
-        }
-        6 => {
-            control::send(Cmd::SaveConfig);
-        }
-        7 => {
-            crate::ui::view::set_view(0);
-        }
-        8 => {
-            crate::ui::view::set_view(1);
-        }
-        9 => {
-            crate::ui::view::set_view(2);
-        }
-        10 => {
-            crate::ui::view::set_view(3);
-        }
-        11 => {
-            crate::ui::view::set_view(4);
-        }
-        12 => {
-            crate::ui::view::set_view(5);
-        }
-        13 => {
-            crate::ui::view::set_view(6);
-        }
-        14 => {
-            crate::ui::view::set_view(7);
-        }
-        15 => {
-            crate::ui::view::set_view(8);
-        }
-        16 => {
-            crate::ui::view::set_view(9);
-        }
-        17 => {
-            crate::ui::overlay::toggle_help();
-        }
-        18 => {
-            if let Some(h) = selected_hash {
-                crate::ui::overlay::open_detail(h);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn build_palette(out: &mut String, c: &Caps, inner: usize, term_h: usize, line: &Line) {
-    let query = crate::ui::overlay::palette_query();
-    let sel = crate::ui::overlay::PALETTE_SEL.load(std::sync::atomic::Ordering::Relaxed);
-
-    // Filter items by substring match (case-insensitive).
-    let matches: Vec<(usize, &str, &str)> = if query.is_empty() {
-        PALETTE_CMDS
-            .iter()
-            .enumerate()
-            .map(|(i, (_, lbl, hint))| (i, *lbl, *hint))
-            .collect()
-    } else {
-        let ql = query.to_lowercase();
-        PALETTE_CMDS
-            .iter()
-            .enumerate()
-            .filter(|(_, (key, _, _))| key.contains(&*ql))
-            .map(|(i, (_, lbl, hint))| (i, *lbl, *hint))
-            .collect()
-    };
-
-    // Header: search bar.
-    let prompt = format!(
-        "{cy}:{r} {q}{cur}",
-        cy = c_header(c),
-        r = c.reset(),
-        q = query,
-        cur = if c.utf8 { "▌" } else { "_" },
-    );
-    line(out, &prompt, 2 + dwidth(&query) + 1);
-
-    // Separator.
-    let sep_char = if c.utf8 { "─" } else { "-" };
-    let sep = sep_char.repeat(inner.saturating_sub(4));
-    line(
-        out,
-        &format!("{d} {sep}{r}", d = c_dim(c), r = c.reset()),
-        1 + dwidth(&sep),
-    );
-
-    let budget = term_h.saturating_sub(6).min(matches.len());
-    // Scroll window: keep selected row visible.
-    let window_start = if sel >= budget { sel + 1 - budget } else { 0 };
-
-    for (row_idx, (_, lbl, hint)) in matches.iter().enumerate().skip(window_start).take(budget) {
-        let is_sel = row_idx == sel;
-        let gutter = if is_sel {
-            format!("{}❯{} ", c_header(c), c.reset())
-        } else {
-            "  ".to_string()
-        };
-        let lbl_col = if is_sel {
-            c_ok(c)
-        } else {
-            c.reset().to_string()
-        };
-        let row = format!(
-            "{g}{lbl_col}{lbl:<32}{r}  {d}{hint}{r}",
-            g = gutter,
-            lbl = truncate(lbl, 32, c.utf8),
-            r = c.reset(),
-            d = c_dim(c),
-            hint = hint,
-        );
-        line(out, &row, 2 + dwidth(lbl) + 2 + dwidth(hint));
-    }
-
-    if matches.is_empty() {
-        line(
-            out,
-            &format!("{d} (no matches){r}", d = c_dim(c), r = c.reset()),
-            dwidth(" (no matches)"),
-        );
-    }
-}
-
-// ---- [detail] per-torrent detail card overlay (F3.2) ------------------------
+// ---- [detail] per-torrent detail card overlay ------------------------
 fn build_detail(
     out: &mut String,
     f: &Frame,
@@ -2257,13 +1544,12 @@ fn build_detail(
     line: &Line,
     rule: &Rule,
 ) {
-    let hash = crate::ui::overlay::detail_hash();
+    let hash = f.detail;
     let tv = hash.and_then(|h| f.rows.iter().find(|r| r.info_hash == h));
     match tv {
         None => {
-            // Distinguish: no hash stored vs hash present but torrent is busy/removed.
             let msg = if hash.is_some() {
-                " torrent announcing - detail will reappear momentarily"
+                " (this torrent was removed)"
             } else {
                 " (no torrent selected - press Enter on a row)"
             };
@@ -2280,7 +1566,7 @@ fn build_detail(
         }
         Some(tv) => {
             // Header: name + sub-tab selector.
-            let sub = crate::ui::overlay::DETAIL_SUB.load(std::sync::atomic::Ordering::Relaxed);
+            let sub = usize::from(f.wire);
             let sub_strip = format!(
                 " {i}{info}{r}  {w}{wire}{r} ",
                 i = if sub == 0 { c_header(c) } else { c_dim(c) },
@@ -2304,7 +1590,11 @@ fn build_detail(
                     let up_str = crate::utils::format_bytes_u64(tv.uploaded);
                     let s_str = tv.seeders.to_string();
                     let l_str = tv.leechers.to_string();
-                    let nxt_str = fmt_mmss(tv.secs_to_announce);
+                    let nxt_str = format!(
+                        "{} ({})",
+                        fmt_mmss(tv.secs_to_announce),
+                        tv.schedule_reason.label()
+                    );
                     let err_str = tv.error_count.to_string();
                     let err_col = if tv.error_count > 0 {
                         c_err(c)
@@ -2321,7 +1611,7 @@ fn build_detail(
                     kv_row(out, c, inner, line, "uploaded", &up_str, &c_ok(c));
                     kv_row(out, c, inner, line, "seeders", &s_str, &c_ok(c));
                     kv_row(out, c, inner, line, "leechers", &l_str, &c_warn(c));
-                    kv_row(out, c, inner, line, "next ann.", &nxt_str, &c_dim(c));
+                    kv_row(out, c, inner, line, "next announce", &nxt_str, &c_dim(c));
                     kv_row(out, c, inner, line, "errors", &err_str, &err_col);
                     kv_row(out, c, inner, line, "state", state_str, &state_col);
                     if tv.downloading {
@@ -2444,14 +1734,14 @@ fn build_confirm_remove(
     line: &Line,
     rule: &Rule,
 ) {
-    let targets = crate::ui::overlay::confirm_targets();
+    let targets = &f.confirm;
     let n = targets.len();
     rule_line(out, c, b, rule, Some("confirm remove"));
     line(out, "", 0);
     let head = format!(
         "{rd}{bold} Remove {n} torrent{plural}?{r}",
         rd = c_err(c),
-        bold = BOLD_if(c.color),
+        bold = bold_if(c.color),
         n = n,
         plural = if n == 1 { "" } else { "s" },
         r = c.reset(),
@@ -2467,11 +1757,20 @@ fn build_confirm_remove(
     line(
         out,
         &format!(
-            "{d} Announces stop and the seeding state is dropped. This cannot be undone.{r}",
+            "{d} Each file moves to removed/ in the torrent folder and stopped is announced.{r}",
             d = c_dim(c),
             r = c.reset()
         ),
-        dwidth(" Announces stop and the seeding state is dropped. This cannot be undone."),
+        0,
+    );
+    line(
+        out,
+        &format!(
+            "{d} Move a file back to resume where it left off.{r}",
+            d = c_dim(c),
+            r = c.reset()
+        ),
+        0,
     );
     line(out, "", 0);
 
@@ -2518,7 +1817,7 @@ fn build_confirm_remove(
     );
 }
 
-// ---- [0/rto] ratio: cumulative upload graph (F1.1) --------------------------
+// ---- [0/rto] ratio: cumulative upload graph --------------------------
 fn build_ratio(out: &mut String, f: &Frame, c: &Caps, inner: usize, line: &Line) {
     let uptime = (f.now - f.started).num_seconds().max(0) as u64;
     let total_up = f.rows.iter().map(|t| t.uploaded).sum::<u64>();
@@ -2536,10 +1835,14 @@ fn build_ratio(out: &mut String, f: &Frame, c: &Caps, inner: usize, line: &Line)
         return;
     }
 
-    // Graph area: height = available rows - 2 (axes), width = inner - 10 (Y labels).
-    let body_h = (f.term_h.saturating_sub(8)).clamp(4, 20);
+    // Graph height: what the window leaves after the frame's chrome (6 rows)
+    // and the lines under the graph (axis, time labels, summary, and the ETA
+    // when shown), up to 20 rows. Too short a window shows the summary only.
+    let under = 3 + usize::from(f.eta_next_milestone_secs.is_some());
+    let body_h = f.term_h.saturating_sub(6 + under).min(20);
     let label_w = 9usize; // "12.3 GB  " right-aligned Y axis
-    let graph_w = inner.saturating_sub(label_w + 2).max(10);
+    // label + its space + graph fill the row inside the borders' padding.
+    let graph_w = inner.saturating_sub(label_w + 3).max(10);
 
     // If no bytes have been uploaded yet, show a flat empty graph rather than
     // filling the whole chart at zero (which happens when threshold == 0
@@ -2594,8 +1897,10 @@ fn build_ratio(out: &mut String, f: &Frame, c: &Caps, inner: usize, line: &Line)
         .collect();
 
     // Draw graph top-to-bottom. Row r (0 = bottom) is "lit" for a column when the
-    // column's height reaches into that row.
-    for row in (0..body_h).rev() {
+    // column's height reaches into that row. A window too short for a readable
+    // graph gets the summary alone.
+    let graph_rows = if body_h >= 2 { body_h } else { 0 };
+    for row in (0..graph_rows).rev() {
         let y_label = if row == body_h - 1 {
             crate::utils::format_bytes_u64(max_up)
         } else if row == 0 {
@@ -2635,33 +1940,35 @@ fn build_ratio(out: &mut String, f: &Frame, c: &Caps, inner: usize, line: &Line)
     }
 
     // X axis with start/end time labels under the corners.
-    let axis = {
-        let mut s = format!("{d}{:>label_w$} ", "", d = c_dim(c), label_w = label_w);
-        for _ in 0..graph_w {
-            s.push('─');
+    if graph_rows > 0 {
+        let axis = {
+            let mut s = format!("{d}{:>label_w$} ", "", d = c_dim(c), label_w = label_w);
+            for _ in 0..graph_w {
+                s.push('─');
+            }
+            s.push_str(c.reset());
+            s
+        };
+        line(out, &axis, label_w + 1 + graph_w);
+        {
+            let left = fmt_hms(first_secs.max(0) as u64);
+            let right = fmt_hms(last_secs.max(0) as u64);
+            let gap = graph_w.saturating_sub(dwidth(&left) + dwidth(&right));
+            let xlabels = format!(
+                "{pad}{d}{left}{sp}{right}{r}",
+                pad = " ".repeat(label_w + 1),
+                d = c_dim(c),
+                left = left,
+                sp = " ".repeat(gap),
+                right = right,
+                r = c.reset(),
+            );
+            line(out, &xlabels, label_w + 1 + graph_w);
         }
-        s.push_str(c.reset());
-        s
-    };
-    line(out, &axis, label_w + 1 + graph_w);
-    {
-        let left = "0s";
-        let right = fmt_hms(uptime);
-        let gap = graph_w.saturating_sub(dwidth(left) + dwidth(&right));
-        let xlabels = format!(
-            "{pad}{d}{left}{sp}{right}{r}",
-            pad = " ".repeat(label_w + 1),
-            d = c_dim(c),
-            left = left,
-            sp = " ".repeat(gap),
-            right = right,
-            r = c.reset(),
-        );
-        line(out, &xlabels, label_w + 1 + graph_w);
     }
 
     // Summary footer.
-    let peak_speed = crate::ui::history::session_peak();
+    let peak_speed = f.frame_peak_speed;
     let summary = format!(
         "{d} session {uptime}  total ↑ {tot}  peak {pk}/s{r}",
         d = c_dim(c),
@@ -2707,7 +2014,12 @@ mod tests {
         assert_eq!(cell_width('↑'), 1); // up arrow
         assert_eq!(cell_width('📡'), 2); // emoji (announce)
         assert_eq!(cell_width('🌱'), 2); // emoji (peers)
-        assert_eq!(cell_width('⬆'), 2); // heavy up arrow emoji
+        assert_eq!(cell_width('日'), 2); // CJK
+        // Narrow symbols the dashboard draws: one cell each.
+        for ch in ['❯', '✓', '★', '⏎', '●', '⇩', '▲', '›'] {
+            assert_eq!(cell_width(ch), 1, "{ch}");
+        }
+        assert_eq!(cell_width('\u{301}'), 0); // combining acute accent
     }
 
     #[test]
@@ -2795,5 +2107,312 @@ mod tests {
         );
         assert_eq!(*heights.first().unwrap(), 0);
         assert_eq!(*heights.last().unwrap(), 64); // 8 rows * 8 == full
+    }
+
+    use crate::torrent::ScheduleReason;
+    use crate::ui::overlay::Overlay;
+    use crate::ui::snapshot::{ClientView, Frame, TorrentView, lint_plausibility};
+
+    const OVERLAYS: [Overlay; 5] = [
+        Overlay::None,
+        Overlay::Help,
+        Overlay::Detail,
+        Overlay::ConfirmRemove,
+        Overlay::Plausibility,
+    ];
+    const SIZES: [(u16, u16); 5] = [(80, 24), (92, 28), (140, 40), (60, 14), (40, 8)];
+
+    fn row(name: &str, hash: u8, downloading: bool, errors: u16) -> TorrentView {
+        TorrentView {
+            name: name.to_string(),
+            info_hash: [hash; 20],
+            seeders: 12,
+            leechers: 3,
+            up_speed: if downloading { 0 } else { 1_572_864 },
+            uploaded: 7_340_032_000,
+            length: 734_003_200,
+            secs_to_announce: 1234,
+            error_count: errors,
+            downloading,
+            schedule_reason: ScheduleReason::Interval,
+            dl_percent: if downloading { 42 } else { 100 },
+            urls: vec![
+                String::from("https://tracker.example.org/announce"),
+                String::from("udp://tracker.example.net:6969/announce"),
+            ],
+            last_wire: None,
+        }
+    }
+
+    fn frame(term_h: u16) -> Frame {
+        let rows = vec![
+            row("TorrentDeTestPourMirage", 1, false, 0),
+            row("TorrentDeTestPourMirage (multi-file)", 2, true, 0),
+            row(
+                "TorrentDeTestPourMirage 日本語 with a very long name that must be cut",
+                3,
+                false,
+                2,
+            ),
+        ];
+        // A fixed instant and a fixed feed: the frame is the same on every run.
+        let now = chrono::DateTime::from_timestamp(1_764_504_000, 0).unwrap();
+        let event = |secs: i64, kind, torrent: &str, msg: &str| crate::ui::events::UiEvent {
+            at: now - chrono::Duration::seconds(secs),
+            kind,
+            torrent: torrent.into(),
+            msg: msg.into(),
+        };
+        use crate::ui::events::EventKind as K;
+        let feed = vec![
+            event(
+                300,
+                K::Added,
+                "TorrentDeTestPourMirage",
+                "added, 2 tracker(s)",
+            ),
+            event(
+                299,
+                K::AnnounceSent,
+                "TorrentDeTestPourMirage",
+                "2 tracker(s) [started]",
+            ),
+            event(
+                298,
+                K::PeersUpdated,
+                "TorrentDeTestPourMirage",
+                "S:12 L:3 int:1800s",
+            ),
+            event(120, K::UploadTick, "TorrentDeTestPourMirage", "+1.2 GB"),
+            event(
+                60,
+                K::Error,
+                "TorrentDeTestPourMirage 日本語",
+                "unreachable: timed out",
+            ),
+            event(
+                5,
+                K::Done,
+                "config",
+                "saved to ~/.config/Mirage/config.toml",
+            ),
+        ];
+        Frame {
+            client: Some(ClientView {
+                name: String::from("transmission-4.1.1"),
+                peer_id: String::from("-TR4110-abcdefghijkl"),
+                key: 0x5D8B_A306,
+                user_agent: String::from("Transmission/4.1.1"),
+                sample_query: String::from(
+                    "?info_hash=…&peer_id=-TR4110-abcdefghijkl&port=51413&uploaded=…\
+                     &downloaded=…&left=…&numwant=80&key=5D8BA306&compact=1\
+                     &supportcrypto=1&event=started",
+                ),
+            }),
+            started: now - chrono::Duration::seconds(5000),
+            now,
+            detail: Some([1; 20]),
+            wire: false,
+            confirm: vec![[1; 20], [2; 20]],
+            plausibility: lint_plausibility(&rows, 2_097_152),
+            feed: feed
+                .into_iter()
+                .rev()
+                .take(feed_capacity(term_h, 3))
+                .rev()
+                .collect(),
+            term_h: term_h as usize,
+            spinner: 3,
+            up_history: (0..120)
+                .map(|i| (i * 40, (i as u64) * 61_000_000))
+                .collect(),
+            frame_peak_speed: 2_097_152,
+            celebrate: false,
+            celebrate_label: String::new(),
+            eta_next_milestone_secs: Some(3_725),
+            next_milestone_label: String::from("10.0×"),
+            marked: Default::default(),
+            rows,
+        }
+    }
+
+    /// The frame as the terminal shows it: escapes removed, one string per row.
+    fn screen(frame: &str) -> Vec<String> {
+        let mut text = String::with_capacity(frame.len());
+        let mut chars = frame.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\x1b' {
+                text.push(ch);
+                continue;
+            }
+            match chars.next() {
+                // CSI: parameters, then one final byte in @..~
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL
+                Some(']') => {
+                    for c in chars.by_ref() {
+                        if c == '\x07' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rows: Vec<String> = text.split("\r\n").map(String::from).collect();
+        if rows.last().is_some_and(|r| r.is_empty()) {
+            rows.pop();
+        }
+        rows
+    }
+
+    /// Every terminal kind: colour or not, UTF-8 or ASCII.
+    const CAPS: [Caps; 4] = [
+        Caps {
+            color: true,
+            truecolor: true,
+            utf8: true,
+        },
+        Caps {
+            color: true,
+            truecolor: false,
+            utf8: false,
+        },
+        Caps {
+            color: false,
+            truecolor: false,
+            utf8: true,
+        },
+        Caps {
+            color: false,
+            truecolor: false,
+            utf8: false,
+        },
+    ];
+
+    /// Render every view under every overlay, the overlay's data set up first.
+    fn each_render(caps: &[Caps], mut check: impl FnMut(u16, u16, View, Overlay, Vec<String>)) {
+        for &c in caps {
+            for (w, h) in SIZES {
+                let f = frame(h);
+                for view in View::ALL {
+                    for ov in OVERLAYS {
+                        let out = build_frame_with(c, &f, w, view, 1, ov);
+                        check(w, h, view, ov, screen(&out));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_view_fits_the_terminal() {
+        each_render(&CAPS, |w, h, view, ov, rows| {
+            assert!(
+                rows.len() <= h as usize,
+                "{view:?}/{ov:?} at {w}x{h}: {} rows",
+                rows.len()
+            );
+            let too_small = w < 40 || h < 8;
+            for (i, r) in rows.iter().enumerate() {
+                // The box is drawn edge to edge: every row is exactly as wide
+                // as the window, so a border can never drift.
+                assert!(
+                    too_small || dwidth(r) == w as usize,
+                    "{view:?}/{ov:?} at {w}x{h}, row {i} is {} cells: {r:?}",
+                    dwidth(r)
+                );
+            }
+            assert!(
+                too_small || rows.len() == h as usize,
+                "{view:?}/{ov:?} at {w}x{h}: {} rows, the box must fill the window",
+                rows.len()
+            );
+        });
+    }
+
+    #[test]
+    fn queries_wrap_between_parameters() {
+        let q = "GET /announce?info_hash=…&peer_id=-TR4140-abcdefghijkl&port=51413&uploaded=…";
+        let lines = wrap_query(q, 40);
+        assert_eq!(lines.concat(), q, "nothing lost");
+        assert!(lines.iter().all(|l| dwidth(l) <= 40), "{lines:?}");
+        assert_eq!(lines[0], "GET /announce?info_hash=…&");
+        // A parameter longer than a line is cut where it must.
+        let long = wrap_query(&"x".repeat(25), 10);
+        assert_eq!(long, vec!["x".repeat(10), "x".repeat(10), "x".repeat(5)]);
+    }
+
+    #[test]
+    fn dash_rows_leave_room_for_the_more_line() {
+        assert_eq!(dash_rows(28, 3), (3, false));
+        assert_eq!(dash_rows(28, 30), (12, true));
+        assert_eq!(dash_rows(14, 30), (3, true)); // 4 rows of room
+        assert_eq!(dash_rows(8, 3), (0, true));
+        assert_eq!(feed_capacity(28, 3), 15);
+    }
+
+    #[test]
+    fn the_torrent_list_shows_names_and_progress() {
+        let f = frame(28);
+        let rows = screen(&build_frame_with(
+            CAPS[0],
+            &f,
+            92,
+            View::Torrents,
+            0,
+            Overlay::None,
+        ))
+        .join("\n");
+        assert!(rows.contains("TorrentDeTestPourMirage"), "{rows}");
+        assert!(
+            rows.contains("DL 42%"),
+            "downloading row shows its progress"
+        );
+        assert!(
+            rows.contains("transmission-4.1.1"),
+            "client line in the header"
+        );
+    }
+
+    /// Writes every frame, as plain text (`.txt`, to review a layout by eye)
+    /// and as sent to the terminal (`.ansi`, to diff a refactor byte for
+    /// byte): `MIRAGE_DUMP_DIR=/tmp/views cargo test dump_views -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_views() {
+        let dir = std::env::var_os("MIRAGE_DUMP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("mirage-views"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The settings the frames show, fixed.
+        crate::CONFIG.store(std::sync::Arc::new(crate::config::Config {
+            port: 51413,
+            ..crate::config::Config::default()
+        }));
+        for (i, &c) in CAPS.iter().enumerate() {
+            for (w, h) in SIZES {
+                let f = frame(h);
+                for view in View::ALL {
+                    for ov in OVERLAYS {
+                        let out = build_frame_with(c, &f, w, view, 1, ov);
+                        let name = format!("caps{i}-{w}x{h}-{view:?}-{ov:?}");
+                        std::fs::write(dir.join(format!("{name}.ansi")), &out).unwrap();
+                        std::fs::write(
+                            dir.join(format!("{name}.txt")),
+                            screen(&out).join("\n") + "\n",
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        }
+        eprintln!("views written to {}", dir.display());
     }
 }

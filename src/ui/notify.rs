@@ -38,25 +38,38 @@ fn os_notify(body: &str) {
     // backslashes so it cannot terminate or escape the string literal.
     let safe: String = body.chars().filter(|&ch| ch != '"' && ch != '\\').collect();
     let script = format!("display notification \"{safe}\" with title \"Mirage\"");
-    let _ = tokio::process::Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    spawn_detached(
+        std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script),
+    );
 }
 
 #[cfg(target_os = "linux")]
 fn os_notify(body: &str) {
     // notify-send "Mirage" "<body>" - body is a separate argv entry, no shell.
-    let _ = tokio::process::Command::new("notify-send")
-        .arg("Mirage")
-        .arg(body)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    spawn_detached(
+        std::process::Command::new("notify-send")
+            .arg("Mirage")
+            .arg(body),
+    );
+}
+
+/// Run a helper with no terminal I/O, and reap it from a thread so it never
+/// lingers as a zombie. Best-effort: a missing helper is ignored.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn spawn_detached(command: &mut std::process::Command) {
+    use std::process::Stdio;
+    if let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// Other platforms: the OSC 9 terminal channel is the only path.

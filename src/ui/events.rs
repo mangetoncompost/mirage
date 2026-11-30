@@ -1,32 +1,28 @@
 //! Global, lock-light event ring buffer that feeds the dashboard's "recent
 //! events" pane. Pushed to from explicit, typed `emit()` calls at the handful
-//! of meaningful announce/watcher sites (NOT from a tracing layer: scraping log
+//! of meaningful announce/folder sites (NOT from a tracing layer: scraping log
 //! strings is fragile and `trace!("scheduler tick")` would flood the ring).
 //!
-//! Uses `std::sync::Mutex` (not tokio) so the watcher's blocking notify thread
+//! Uses `std::sync::Mutex` (not tokio) so the folder scan's blocking thread
 //! can push without a runtime handle. The lock is never held across `.await`.
 
-use once_cell::sync::Lazy;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Cap on retained events. ~50 fits a typical feed pane.
 const CAP: usize = 50;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EventKind {
-    ConnectOk,    // UDP connect handshake succeeded
-    ConnectFail,  // resolve / connect / build failed
-    AnnounceSent, // announce request dispatched
-    PeersUpdated, // tracker returned seeders/leechers
-    UploadTick,   // fake upload accounted this announce
-    Added,        // torrent added by watcher
-    Removed,      // torrent removed by watcher
-    Error,        // tracker failure_reason / bad response / transport error
-    Exported,     // session snapshot written to a JSON file (F2.3)
-    #[allow(dead_code)]
-    GoalReached, // per-torrent upload target hit; upload auto-capped (F2.2)
-    Milestone,    // a ratio milestone was crossed (F1.3 celebration)
+    Done,         // an action asked from the dashboard succeeded
+    AnnounceSent, // announce round started
+    PeersUpdated, // a tracker returned seeders/leechers
+    UploadTick,   // fake upload credited by an announce
+    Added,        // torrent loaded from the folder, or imported
+    Removed,      // torrent unloaded
+    Error,        // tracker refusal, transport error, unreadable file
+    Exported,     // session snapshot written to a JSON file
+    Milestone,    // a ratio milestone was crossed
 }
 
 impl EventKind {
@@ -39,8 +35,7 @@ impl EventKind {
     /// feed columns aligned.
     pub fn glyph(self) -> &'static str {
         match self {
-            EventKind::ConnectOk => "✓",
-            EventKind::ConnectFail => "✗",
+            EventKind::Done => "✓",
             EventKind::AnnounceSent => "»",
             EventKind::PeersUpdated => "●",
             EventKind::UploadTick => "↑",
@@ -48,7 +43,6 @@ impl EventKind {
             EventKind::Removed => "-",
             EventKind::Error => "▲",
             EventKind::Exported => "⇩",
-            EventKind::GoalReached => "✔",
             EventKind::Milestone => "★",
         }
     }
@@ -56,8 +50,7 @@ impl EventKind {
     /// ASCII fallback glyph for non-UTF-8 terminals.
     pub fn glyph_ascii(self) -> &'static str {
         match self {
-            EventKind::ConnectOk => "+",
-            EventKind::ConnectFail => "x",
+            EventKind::Done => "+",
             EventKind::AnnounceSent => ">",
             EventKind::PeersUpdated => "*",
             EventKind::UploadTick => "^",
@@ -65,7 +58,6 @@ impl EventKind {
             EventKind::Removed => "-",
             EventKind::Error => "!",
             EventKind::Exported => "v",
-            EventKind::GoalReached => "*",
             EventKind::Milestone => "*",
         }
     }
@@ -79,16 +71,16 @@ pub struct UiEvent {
     pub msg: Box<str>,
 }
 
-static EVENTS: Lazy<Mutex<VecDeque<UiEvent>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(CAP)));
+static EVENTS: Mutex<VecDeque<UiEvent>> = Mutex::new(VecDeque::new());
+
+/// The ring. Poison-tolerant, so a panicked emitter never wedges the feed.
+fn ring() -> MutexGuard<'static, VecDeque<UiEvent>> {
+    EVENTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Push an event. Cheap, sync, callable from async or blocking threads.
-/// The lock is poison-tolerant so a panicked emitter never wedges the feed.
 pub fn emit(kind: EventKind, torrent: &str, msg: impl Into<Box<str>>) {
-    let mut q = match EVENTS.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut q = ring();
     if q.len() == CAP {
         q.pop_front();
     }
@@ -107,10 +99,7 @@ pub fn emit(kind: EventKind, torrent: &str, msg: impl Into<Box<str>>) {
 
 /// Last `n` events, oldest-first (ready to print top-to-bottom, newest at bottom).
 pub fn snapshot(n: usize) -> Vec<UiEvent> {
-    let q = match EVENTS.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let q = ring();
     let len = q.len();
     let start = len.saturating_sub(n);
     q.iter().skip(start).cloned().collect()
@@ -123,8 +112,7 @@ mod tests {
     #[test]
     fn emit_each_kind_lands_in_ring() {
         let kinds = [
-            EventKind::ConnectOk,
-            EventKind::ConnectFail,
+            EventKind::Done,
             EventKind::AnnounceSent,
             EventKind::PeersUpdated,
             EventKind::UploadTick,
@@ -132,7 +120,6 @@ mod tests {
             EventKind::Removed,
             EventKind::Error,
             EventKind::Exported,
-            EventKind::GoalReached,
             EventKind::Milestone,
         ];
         for k in kinds {

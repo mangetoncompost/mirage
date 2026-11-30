@@ -1,80 +1,50 @@
-//! Active-view + row-selection state for the TTY dashboard's 10-tab UI.
+//! Active-view + row-selection state for the TTY dashboard's four tabs.
 //!
 //! The key reader runs on a detached OS thread (see [`super::keys`]) while the
 //! frame is built on a tokio task (see [`super::mod::run`]); they never share a
 //! lock, so the bridge between "user pressed a key" and "render this view" is a
 //! set of process-global atomics.
 //!
-//! Overlay state (Help, Palette, Detail) has been moved to [`super::overlay`]
-//! so it can be reused independently of the tab index.
+//! Overlay state (help, detail card, confirmation) lives in [`super::overlay`],
+//! independent of the tab index.
 
-use once_cell::sync::Lazy;
 use std::collections::HashSet;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
-/// Which of the ten tabs is active. Keep in sync with `TAB_LABELS` in
-/// `render.rs`.
+/// The tabs, in order; keys 1 to 4 select them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub enum View {
-    Dashboard = 0,
-    Torrents = 1,
-    Trackers = 2,
-    Speeds = 3,
-    Client = 4,
-    Schedule = 5,
-    Network = 6,
-    Logs = 7,
-    Config = 8,
-    Ratio = 9, // F1.1 cumulative-upload graph (10th tab, key `0`)
+    /// The torrent list and the event feed.
+    Torrents = 0,
+    /// Upload and download bands, edited live.
+    Speeds = 1,
+    /// Cumulative upload graph.
+    Ratio = 2,
+    /// Emulated client, network and config file.
+    Settings = 3,
 }
 
 impl View {
+    pub const ALL: [View; 4] = [View::Torrents, View::Speeds, View::Ratio, View::Settings];
+
     pub fn from_index(i: usize) -> View {
-        use View::*;
-        [
-            Dashboard, Torrents, Trackers, Speeds, Client, Schedule, Network, Logs, Config, Ratio,
-        ][i.min(9)]
+        View::ALL[i.min(View::ALL.len() - 1)]
     }
 }
 
-/// Selected tab index (0..=9).
+/// Selected tab index.
 static ACTIVE_VIEW: AtomicUsize = AtomicUsize::new(0);
-/// Selected row within list-style views (Dashboard/Torrents/Trackers).
+/// Selected row: a torrent on the Torrents tab, a setting on the Speeds tab.
 static SEL: AtomicUsize = AtomicUsize::new(0);
-/// Trackers tab: false = per-torrent rows (default), true = aggregated by host.
-/// Toggled with `g` while the Trackers tab is active. Read once per tick in
-/// `render_once` and passed into `build_frame` as a plain bool.
-static TRK_AGGREGATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Is the Trackers tab in aggregated-by-host mode?
-pub fn trk_aggregated() -> bool {
-    TRK_AGGREGATED.load(Ordering::Relaxed)
-}
-
-/// Flip the Trackers tab between per-torrent and aggregated-by-host.
-pub fn toggle_trk_aggregated() {
-    TRK_AGGREGATED.fetch_xor(true, Ordering::Relaxed);
-    super::request_redraw();
-}
-/// Multi-selected torrent info-hashes (F2.1). Empty = no batch selection.
+/// Multi-selected torrent info-hashes. Empty = no batch selection.
 /// Cleared on tab switch (set_view) so a stale set never targets dead torrents.
-static MARKED: Lazy<Mutex<HashSet<[u8; 20]>>> = Lazy::new(|| Mutex::new(HashSet::new()));
-
-/// Delegates to the unified overlay system in [`super::overlay`].
-#[allow(dead_code)]
-pub fn help_open() -> bool {
-    super::overlay::help_open()
-}
-#[allow(dead_code)]
-pub fn toggle_help() {
-    super::overlay::toggle_help();
-}
+static MARKED: LazyLock<Mutex<HashSet<[u8; 20]>>> = LazyLock::new(Default::default);
 
 /// The current frame's torrent info-hashes, in display order. Published by the
 /// render loop each tick so the (lock-free) key thread can resolve the selected
-/// row into a `control::Cmd` target without touching the async `TORRENTS` lock.
+/// row into a `control::Cmd` target without touching the torrents.
 static ROWS: Mutex<Vec<[u8; 20]>> = Mutex::new(Vec::new());
 
 /// Render loop → publish the current row identities (called once per tick).
@@ -89,23 +59,20 @@ pub fn row_count() -> usize {
     ROWS.lock().map(|g| g.len()).unwrap_or(0)
 }
 
-/// Key thread → info-hash of the currently selected row, if any. Skips the
-/// all-zero sentinel a busy (mid-announce) row publishes, so a command never
-/// targets a placeholder.
+/// Key thread → info-hash of the currently selected row, if any.
 pub fn selected_hash() -> Option<[u8; 20]> {
-    let g = ROWS.lock().ok()?;
-    g.get(sel()).copied().filter(|h| *h != [0u8; 20])
+    ROWS.lock().ok()?.get(sel()).copied()
 }
 
 pub fn active_view() -> View {
     View::from_index(ACTIVE_VIEW.load(Ordering::Relaxed))
 }
 
-/// Set the active view by 0-based index (clamped to 0..=9). Resets row selection
+/// Set the active view by 0-based index (clamped to the tabs). Resets row selection
 /// so switching tabs never lands on a stale out-of-range row. Also closes any
 /// open overlay so leaving a tab doesn't strand the user in a stale overlay.
 pub fn set_view(i: usize) {
-    ACTIVE_VIEW.store(i.min(9), Ordering::Relaxed);
+    ACTIVE_VIEW.store(i.min(View::ALL.len() - 1), Ordering::Relaxed);
     SEL.store(0, Ordering::Relaxed);
     // Close the detail overlay on tab switch (palette/help the key handler closes).
     super::overlay::close_detail();
@@ -118,7 +85,7 @@ pub fn set_view(i: usize) {
     }
 }
 
-// --- Multi-select helpers (F2.1) ---------------------------------------------
+// --- Multi-select helpers ---------------------------------------------
 
 /// Toggle the mark on a torrent. Returns the new mark state.
 pub fn toggle_mark(hash: [u8; 20]) -> bool {
@@ -139,9 +106,7 @@ pub fn toggle_mark(hash: [u8; 20]) -> bool {
 pub fn mark_all() {
     let rows = ROWS.lock().ok().map(|g| g.clone()).unwrap_or_default();
     if let Ok(mut g) = MARKED.lock() {
-        for h in rows.iter().filter(|h| **h != [0u8; 20]) {
-            g.insert(*h);
-        }
+        g.extend(rows);
     }
 }
 
@@ -155,12 +120,6 @@ pub fn clear_marks() {
 /// Returns the set of currently marked hashes (POD copy for the snapshot).
 pub fn marked_set() -> HashSet<[u8; 20]> {
     MARKED.lock().map(|g| g.clone()).unwrap_or_default()
-}
-
-/// Whether a given hash is marked.
-#[allow(dead_code)]
-pub fn is_marked(hash: &[u8; 20]) -> bool {
-    MARKED.lock().map(|g| g.contains(hash)).unwrap_or(false)
 }
 
 /// Returns the marked hashes as a vec, or falls back to `selected_hash()` if
@@ -181,7 +140,7 @@ pub fn marked_or_selected() -> Vec<[u8; 20]> {
 /// Cycle to the next/previous tab (wraps around). `delta` is +1 or -1.
 pub fn cycle_view(delta: i32) {
     let cur = ACTIVE_VIEW.load(Ordering::Relaxed) as i32;
-    let next = (cur + delta).rem_euclid(10) as usize;
+    let next = (cur + delta).rem_euclid(View::ALL.len() as i32) as usize;
     set_view(next);
 }
 

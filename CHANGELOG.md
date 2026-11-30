@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Torrents are added by dropping them: onto the dashboard window (bracketed paste turns the dropped paths into an import), onto the macOS app icon or with Open With in Finder, or on the command line (`mirage file.torrent ...`, `mirage --add file.torrent` to only copy). Files are checked before they land in the folder and never overwrite an existing one
+- Single instance: a second launch with torrent files hands them to the running Mirage and exits; without files it exits with an error. Two instances used to announce the same torrents under two peer ids
+- Config problems (bad value, unknown key such as `torrent-dir`, unreadable file) are reported in the feed and the logs; the other keys still apply
+- Test suite: render tests of every tab and overlay at five sizes on four kinds of terminal, end-to-end tests of the real binary against a local tracker, and `TorrentDeTestPourMirage` fixtures checked against hashes computed by Python's hashlib
+
+### Changed
+
+- Announces no longer hold any lock across network I/O: each round freezes what it declares, talks to the trackers unlocked, then applies the answers. Rows never show `(announcing...)` any more, and removing or forcing a torrent never waits on a tracker
+- Rounds run in their own tasks, at most 8 at once, so a slow tracker never delays another torrent; a forced announce (`f`) and a new torrent are announced at once instead of after the scheduler's current sleep
+- The folder is read every two seconds instead of watched through file system events: files moved to the Trash are stopped, half-copied files load once complete, network shares work, and an unreadable folder stops nothing
+- While downloading, a torrent announces at the tracker's interval instead of every 45 seconds, and `completed` goes out as soon as the download finishes (never before the tracker's `min interval`). The download starts once a tracker accepted `started`
+- Failed rounds back off (1, 2, 4... minutes, up to an hour) instead of retrying every minute, or every 5 seconds for UDP-only torrents
+- UDP announces resend a lost packet once, accept only the tracker's datagrams, work with IPv6 trackers, and send the raw peer id for client profiles that keep it URL-encoded
+- In non-interactive mode, an empty folder no longer exits: Mirage waits for torrents
+- Default log level is `info` (was `trace`)
+- Lighter: one thread drives the whole engine instead of one per core; `notify`, `once_cell`, `futures-util` and `sanitize-filename` are gone, `plist` is macOS-only, `xdg` Unix-only, and chrono no longer pulls a time zone database
+- The macOS app is an AppleScript droplet, ad hoc signed
+- New app icon: an upload arrow before a desert sunset, mirrored under the horizon in heat-haze bands. It follows the macOS icon grid (it used to fill the whole canvas and looked bigger than its neighbours in the Dock) and is rendered at every size from `assets/icon.svg` by `scripts/make_icon.sh`
+- Minimum Rust version 1.89
+
+### Fixed
+
+- A torrent with several trackers was credited its upload once per tracker in Mirage's own total
+- A tracker answer without `interval` made Mirage announce every 5 seconds
+- Removing a torrent could silently drop other torrents that were announcing at that moment
+- A save of the state file skipped (and so forgot) torrents that were announcing; on Windows the state file was never written (fsync on a read-only handle); two saves could interleave
+- `s` saved the config to the default location even when Mirage was started with `-c`
+- The HTTP key and the UDP key diverged after a key renewal; the dashboard showed the key as `0x5d8ba306` while trackers receive `5D8BA306`
+- An unknown `client` emulated an empty client named `INVALID`; Transmission is emulated instead
+- Tracker passkeys leaked into the stats file (meant to be served), the logs and the feed; only the tracker's origin is kept
+- Pasting text, or dropping a file, onto the dashboard fired its letters as commands (`q` quit, `x` removed)
+- HTTP responses are capped at 256 KiB, and `.torrent` files at 64 MiB, so a hostile server or a wrong file cannot exhaust memory
+- Torrent names with quotes or backslashes produced invalid JSON in the stats file and exports
+- The command palette and the ratio tab drew more rows than the window has, pushing the frame off screen; the ratio graph lost its last column; long names pushed the detail card's border out; the Torrents tab ran names into the state column; symbols such as `✓ ★ ❯ ⏎` were measured two cells wide, misaligning borders
+- A deflate-compressed tracker answer could not be read (the emulated client advertises deflate)
+
 ## v1.3.4 - 2026-05-31
 
 ### Fixed

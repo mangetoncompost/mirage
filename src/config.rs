@@ -1,393 +1,509 @@
-use arc_swap::ArcSwap;
-use once_cell::sync::Lazy;
-use std::str::FromStr;
+//! Configuration (`config.toml`) and the emulated client.
 
-use std::path::PathBuf;
-use toml::Value;
-use tracing::{error, info, warn};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use arc_swap::ArcSwapOption;
+use fake_torrent_client::Client;
+use fake_torrent_client::clients::ClientVersion;
+use tracing::info;
 
 use crate::transmission;
 
-// use crate::json_output;
-
-/// Uppercase-hex session key for the HTTP announce path, set in init_client and
-/// read in build_url. ArcSwap so a runtime client re-init (from the GUI) can
-/// re-store it. The UDP path uses client.key (u32); both serialize the SAME key.
-pub static KEY_HEX: Lazy<ArcSwap<String>> = Lazy::new(|| ArcSwap::from_pointee(String::new()));
-
-/// Visible, user-facing default folder for `.torrent` files: `~/Downloads/Mirage`.
-/// Absolute, so it resolves to the same place no matter the working directory the
-/// process was launched from (terminal cwd, Finder/`Mirage.app`, etc.). Falls back
-/// to a bare relative `Mirage` only if `$HOME` is unset, which never happens on a
-/// normal desktop session.
-pub fn default_torrent_dir() -> PathBuf {
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home).join("Downloads").join("Mirage"),
-        None => PathBuf::from("Mirage"),
-    }
-}
-
-/// Resolve a configured path against the config file's directory when it is
-/// relative. A relative path in a config file means "next to the config", never
-/// "next to wherever the process happened to start". Absolute paths pass through
-/// unchanged. This is what keeps `cargo run` (cwd = repo) and `Mirage.app`
-/// (cwd = home) reading the exact same folder.
-fn anchor_to_config(config_path: &std::path::Path, value: PathBuf) -> PathBuf {
-    if value.is_absolute() {
-        return value;
-    }
-    match config_path.parent() {
-        Some(dir) => dir.join(value),
-        None => value,
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// torrent port
+    /// Client to emulate: "auto" (the local Transmission) or a profile name.
+    pub client: String,
+    /// Listening port declared in announces (never bound).
     pub port: u16,
-    pub min_upload_rate: u32, //in byte
-    pub max_upload_rate: u32, //in byte
-    /// Simulated download speed band (bytes/s), used by the fake download phase.
+    /// Upload speed band (bytes/s).
+    pub min_upload_rate: u32,
+    pub max_upload_rate: u32,
+    /// Simulated download speed band (bytes/s).
     pub min_download_rate: u32,
     pub max_download_rate: u32,
-
-    pub use_pid_file: bool,
-
-    // /// when announcing on HTTPS tracker, do we check the SSL certificate
-    // pub check_https_certs: bool,
-    /// To set the number of peers we want
+    /// Peers requested from trackers; the client profile's value when absent.
     pub numwant: Option<u16>,
-    // pub simultaneous_seed: u16, //useful ?
-    pub client: String,
-    /// Directory scanned for `.torrent` files. Resolved to an absolute path
-    /// (default `~/Downloads/Mirage`) so it does not depend on the launch cwd.
+    /// Folder of `.torrent` files, always absolute.
     pub torrent_dir: PathBuf,
-    // pub key_refresh_every: u16,
-    /// Output file path for the JSON file.
-    /// You may want somethink like `/var/www/mirage.json` to expose it on your web server.
+    pub use_pid_file: bool,
+    /// Session stats file, written after each scheduler pass.
     pub output_stats: Option<PathBuf>,
-    /// Emit a discreet desktop notification (terminal OSC 9 when the dashboard is
-    /// active, else a best-effort `osascript`/`notify-send` shell-out) on a ratio
-    /// milestone. Off by default: nothing is ever sent unless this is true. No
-    /// terminal bell is used.
+    /// Desktop notification on each ratio milestone.
     pub notify_milestones: bool,
     /// Swarm-proportional upload cap: per-leecher upload budget in KiB/s. When
-    /// `Some(k)`, each torrent's fake speed scales with its leecher count toward
-    /// the configured `max_upload_rate` (declaring near-line-speed to an almost
-    /// empty swarm is a classic ratio-faking tell). `None` (the default) keeps
-    /// the original behaviour: the curve ignores swarm size entirely.
+    /// set, each torrent's speed scales with its leecher count toward
+    /// `max_upload_rate`, so Mirage never declares near-line-speed to an
+    /// almost empty swarm.
     pub per_leecher_kib_s: Option<u32>,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Config {
-            // The port number that the client is listening on. Ports reserved for BitTorrent are typically 6881-6889. Clients may choose to give up if it cannot establish
-            // a port within this range. Here ports are random between 49152 and 65534
-            port: fastrand::u16(49152..65534),
-            min_upload_rate: 8192,         //8*1024
-            max_upload_rate: 2097152,      //2048*1024
-            min_download_rate: 8192,       // == .env MIN_DOWNLOAD_RATE hint
-            max_download_rate: 16_777_216, // == .env MAX_DOWNLOAD_RATE hint (16 MiB/s)
-            // check_https_certs: false,
-            use_pid_file: false,
-            numwant: None,
-            torrent_dir: std::env::var("TORRENT_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| default_torrent_dir()),
-            //client: fake_torrent_client::Client::from(fake_torrent_client::clients::ClientVersion::Qbittorrent_4_4_2),
-            // key_refresh_every: 0,
-            // "auto" detects & faithfully emulates the locally installed
-            // Transmission version (falls back to a built-in profile if absent).
             client: String::from("auto"),
+            // Unprivileged range, outside the well-known BitTorrent ports.
+            port: fastrand::u16(49152..65534),
+            min_upload_rate: 8 * 1024,
+            max_upload_rate: 2 * 1024 * 1024,
+            min_download_rate: 8 * 1024,
+            max_download_rate: 16 * 1024 * 1024,
+            numwant: None,
+            torrent_dir: std::env::var_os("TORRENT_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_torrent_dir),
+            use_pid_file: false,
             output_stats: None,
             notify_milestones: false,
             per_leecher_kib_s: None,
         }
     }
 }
-impl Config {
-    pub async fn load_from_file(path: &PathBuf) -> Config {
-        let result: tokio::io::Result<String> = tokio::fs::read_to_string(path).await;
-        let mut config = Config::default();
-        match result {
-            Ok(content) => {
-                let config_value: Value = match toml::from_str(&content) {
-                    Ok(val) => val,
-                    Err(e) => {
-                        error!("Cannot load config file: {e}");
-                        return config;
-                    }
-                };
 
-                let root_table = match config_value {
-                    Value::Table(table) => table,
-                    _ => {
-                        error!("Invalid type in config file");
-                        return config;
-                    }
-                };
+/// The keys `config.toml` may hold. Anything else is reported, so a typo
+/// (`torrent-dir`) does not silently fall back to a default.
+const KEYS: [&str; 12] = [
+    "client",
+    "port",
+    "min_upload_rate",
+    "max_upload_rate",
+    "min_download_rate",
+    "max_download_rate",
+    "numwant",
+    "torrent_dir",
+    "use_pid_file",
+    "output_stats",
+    "notify_milestones",
+    "per_leecher_kib_s",
+];
 
-                if let Some(client) = root_table.get("client") {
-                    if let Some(client) = client.as_str() {
-                        config.client = String::from(client);
-                    } else {
-                        error!("Client is not a string");
-                    }
-                }
-
-                if let Some(port) = root_table.get("port") {
-                    if let Some(port) = port.as_integer() {
-                        if !(1..=65535).contains(&port) {
-                            error!("Invalid port");
-                        } else {
-                            config.port = port as u16;
-                        }
-                    } else {
-                        error!("port is not an integer");
-                    }
-                };
-
-                if let Some(numwant) = root_table.get("numwant") {
-                    if let Some(numwant) = numwant.as_integer() {
-                        if !(1..=65535).contains(&numwant) {
-                            error!("Invalid numwant");
-                        } else {
-                            config.numwant = Some(numwant as u16);
-                        }
-                    } else {
-                        error!("numwant is not an integer");
-                    }
-                };
-
-                if let Some(pid) = root_table.get("use_pid_file") {
-                    if let Some(v) = pid.as_bool() {
-                        config.use_pid_file = v;
-                    } else {
-                        error!("use_pid_file is not a boolean");
-                    }
-                    // Note: the redundant bool::from_str fallback has been removed -
-                    // as_bool() is authoritative for TOML boolean values.
-                }
-
-                if let Some(n) = root_table.get("notify_milestones") {
-                    if let Some(v) = n.as_bool() {
-                        config.notify_milestones = v;
-                    } else {
-                        error!("notify_milestones is not a boolean");
-                    }
-                }
-
-                if let Some(plk) = root_table.get("per_leecher_kib_s") {
-                    if let Some(v) = plk.as_integer() {
-                        if (1..=i64::from(u32::MAX)).contains(&v) {
-                            config.per_leecher_kib_s = Some(v as u32);
-                        } else {
-                            error!("Invalid per_leecher_kib_s (expected 1..=u32::MAX)");
-                        }
-                    } else {
-                        error!("per_leecher_kib_s is not an integer");
-                    }
-                }
-
-                // Rate fields: validate range [0, u32::MAX] and fall through on
-                // bad input (don't return early - later valid fields would be lost).
-                let parse_rate = |label: &str, v: i64| -> Option<u32> {
-                    if (0..=(u32::MAX as i64)).contains(&v) {
-                        Some(v as u32)
-                    } else {
-                        error!("{label} out of range [0, {}]: {v}", u32::MAX);
-                        None
-                    }
-                };
-                if let Some(speed) = root_table.get("min_upload_rate") {
-                    match speed.as_integer() {
-                        Some(v) => {
-                            if let Some(r) = parse_rate("min_upload_rate", v) {
-                                config.min_upload_rate = r;
-                            }
-                        }
-                        None => error!("min_upload_rate is not an integer"),
-                    }
-                }
-                if let Some(speed) = root_table.get("max_upload_rate") {
-                    match speed.as_integer() {
-                        Some(v) => {
-                            if let Some(r) = parse_rate("max_upload_rate", v) {
-                                config.max_upload_rate = r;
-                            }
-                        }
-                        None => error!("max_upload_rate is not an integer"),
-                    }
-                }
-                if let Some(speed) = root_table.get("min_download_rate") {
-                    match speed.as_integer() {
-                        Some(v) => {
-                            if let Some(r) = parse_rate("min_download_rate", v) {
-                                config.min_download_rate = r;
-                            }
-                        }
-                        None => error!("min_download_rate is not an integer"),
-                    }
-                }
-                if let Some(speed) = root_table.get("max_download_rate") {
-                    match speed.as_integer() {
-                        Some(v) => {
-                            if let Some(r) = parse_rate("max_download_rate", v) {
-                                config.max_download_rate = r;
-                            }
-                        }
-                        None => error!("max_download_rate is not an integer"),
-                    }
-                }
-
-                if let Some(dir) = root_table.get("torrent_dir") {
-                    if let Some(dir) = dir.as_str() {
-                        config.torrent_dir = PathBuf::from(dir);
-                    } else {
-                        error!("Invalid torrent_dir");
-                    }
-                }
-
-                if let Some(value) = root_table.get("output_stats") {
-                    if let Some(path) = value.as_str() {
-                        config.output_stats = Some(PathBuf::from(path));
-                    } else {
-                        error!("Invalid output_stats");
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Could not read config file: {} {e}", path.display());
-                info!("Using default configuration");
-            }
-        };
-
-        if !config.speeds_ok() {
-            warn!(
-                "Min upload rate ({}) is greater than max upload rate ({}), switching values",
-                config.min_upload_rate, config.max_upload_rate
-            );
-            std::mem::swap(&mut config.min_upload_rate, &mut config.max_upload_rate);
-        }
-        if config.min_download_rate > config.max_download_rate {
-            warn!(
-                "Min download rate ({}) is greater than max download rate ({}), switching values",
-                config.min_download_rate, config.max_download_rate
-            );
-            std::mem::swap(&mut config.min_download_rate, &mut config.max_download_rate);
-        }
-
-        // Make file-relative paths absolute, anchored to the config's own
-        // directory. Without this, a relative `torrent_dir` resolves against the
-        // process working directory, which differs between a terminal launch and
-        // Mirage.app (cwd = home), so the two would read different folders.
-        config.torrent_dir = anchor_to_config(path, config.torrent_dir);
-        config.output_stats = config.output_stats.map(|p| anchor_to_config(path, p));
-
-        config
-    }
-
-    fn speeds_ok(&self) -> bool {
-        self.min_upload_rate <= self.max_upload_rate
+/// Visible, user-facing default folder for `.torrent` files: `~/Downloads/Mirage`.
+/// Absolute, so it does not depend on where Mirage was launched from (terminal,
+/// Finder, `Mirage.app`).
+pub fn default_torrent_dir() -> PathBuf {
+    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        Some(home) => PathBuf::from(home).join("Downloads").join("Mirage"),
+        None => PathBuf::from("Mirage"),
     }
 }
 
-/// Init the client from the configuration and returns the interval to refresh client key if applicable
-pub async fn init_client(config: &Config) -> Option<u16> {
-    let client = if config.client.eq_ignore_ascii_case("auto") {
-        // Faithful, self-contained emulation of the locally installed
-        // Transmission version (or nearest fallback). Follows updates on relaunch.
-        transmission::build_auto_client()
-    } else {
-        // Legacy path: explicit crate profile by exact enum name.
-        let mut c = fake_torrent_client::Client::default();
-        match fake_torrent_client::clients::ClientVersion::from_str(&config.client) {
-            Ok(selected) => {
-                c.build(selected);
-            }
+/// The config file used when none is given with `-c`.
+pub fn default_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    return xdg::BaseDirectories::with_prefix("Mirage").get_config_file("config.toml");
+    #[cfg(not(unix))]
+    return std::env::var_os("APPDATA")
+        .map(|d| PathBuf::from(d).join("Mirage").join("config.toml"));
+}
+
+/// The config file in use, where the dashboard saves (`s`).
+static PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn path() -> Option<&'static Path> {
+    PATH.get().map(PathBuf::as_path)
+}
+
+impl Config {
+    /// Load `path`, which becomes the file the dashboard saves to. A missing
+    /// file means defaults. Returns the problems found, for the user to see.
+    pub fn load(path: &Path) -> (Config, Vec<String>) {
+        let _ = PATH.set(path.to_path_buf());
+        let base = path.parent().unwrap_or(Path::new("."));
+        match std::fs::read_to_string(path) {
+            Ok(text) => Config::parse(&text, base),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
+            Err(e) => (
+                Config::default(),
+                vec![format!(
+                    "cannot read {}: {e}; using defaults",
+                    path.display()
+                )],
+            ),
+        }
+    }
+
+    /// Parse a config file's text. Relative paths are anchored to `base` (the
+    /// config's directory), never to the working directory, so a terminal
+    /// launch and `Mirage.app` read the same folder. A bad value is reported
+    /// and its default kept; the other keys still apply.
+    pub fn parse(text: &str, base: &Path) -> (Config, Vec<String>) {
+        let mut cfg = Config::default();
+        let table = match text.parse::<toml::Table>() {
+            Ok(table) => table,
             Err(e) => {
-                error!(
-                    "Client {} does not exist, using default one: {e}",
-                    config.client
+                let first_line = e.to_string().lines().next().unwrap_or_default().to_string();
+                return (
+                    cfg,
+                    vec![format!("config ignored, invalid TOML: {first_line}")],
                 );
             }
+        };
+        let mut r = Reader {
+            table: &table,
+            warnings: Vec::new(),
+        };
+        if let Some(v) = r.string("client") {
+            cfg.client = v;
         }
-        // Work around a fake-torrent-client (0.9.11) bug: generate_key() builds a
-        // hex string but parses it as DECIMAL u32, which fails for any key with
-        // a-f, leaving client.key == 0. A constant key=0 is a detectable
-        // fingerprint, so synthesize a real random non-zero key when that happens.
-        ensure_client_key(&mut c);
-        c
-    };
+        if let Some(v) = r.int("port", 1, 65_535) {
+            cfg.port = v;
+        }
+        let rate_max = i64::from(u32::MAX);
+        if let Some(v) = r.int("min_upload_rate", 0, rate_max) {
+            cfg.min_upload_rate = v;
+        }
+        if let Some(v) = r.int("max_upload_rate", 0, rate_max) {
+            cfg.max_upload_rate = v;
+        }
+        if let Some(v) = r.int("min_download_rate", 0, rate_max) {
+            cfg.min_download_rate = v;
+        }
+        if let Some(v) = r.int("max_download_rate", 0, rate_max) {
+            cfg.max_download_rate = v;
+        }
+        if let Some(v) = r.int("numwant", 1, 65_535) {
+            cfg.numwant = Some(v);
+        }
+        if let Some(v) = r.string("torrent_dir") {
+            cfg.torrent_dir = base.join(v);
+        }
+        if let Some(v) = r.boolean("use_pid_file") {
+            cfg.use_pid_file = v;
+        }
+        if let Some(v) = r.string("output_stats") {
+            cfg.output_stats = Some(base.join(v));
+        }
+        if let Some(v) = r.boolean("notify_milestones") {
+            cfg.notify_milestones = v;
+        }
+        if let Some(v) = r.int("per_leecher_kib_s", 1, rate_max) {
+            cfg.per_leecher_kib_s = Some(v);
+        }
+        let mut warnings = r.warnings;
+        for key in table.keys().filter(|k| !KEYS.contains(&k.as_str())) {
+            warnings.push(format!("unknown key `{key}` ignored"));
+        }
+        if cfg.min_upload_rate > cfg.max_upload_rate {
+            warnings.push(String::from("min_upload_rate > max_upload_rate, swapped"));
+            std::mem::swap(&mut cfg.min_upload_rate, &mut cfg.max_upload_rate);
+        }
+        if cfg.min_download_rate > cfg.max_download_rate {
+            warnings.push(String::from(
+                "min_download_rate > max_download_rate, swapped",
+            ));
+            std::mem::swap(&mut cfg.min_download_rate, &mut cfg.max_download_rate);
+        }
+        (cfg, warnings)
+    }
 
-    // Preformat the uppercase-hex key ONCE from the final u32 so the HTTP path
-    // (hex) and the UDP path (key.to_be_bytes()) serialize the SAME key, constant
-    // for the whole session. Real Transmission sends 8 hex uppercase, not decimal.
-    KEY_HEX.store(std::sync::Arc::new(format!("{:08X}", client.key)));
+    /// The config as `config.toml` text, read back identically by `parse`.
+    pub fn to_toml(&self) -> String {
+        use toml::Value;
+        let mut t = toml::Table::new();
+        t.insert("client".into(), Value::String(self.client.clone()));
+        t.insert("port".into(), Value::Integer(self.port.into()));
+        t.insert(
+            "min_upload_rate".into(),
+            Value::Integer(self.min_upload_rate.into()),
+        );
+        t.insert(
+            "max_upload_rate".into(),
+            Value::Integer(self.max_upload_rate.into()),
+        );
+        t.insert(
+            "min_download_rate".into(),
+            Value::Integer(self.min_download_rate.into()),
+        );
+        t.insert(
+            "max_download_rate".into(),
+            Value::Integer(self.max_download_rate.into()),
+        );
+        if let Some(n) = self.numwant {
+            t.insert("numwant".into(), Value::Integer(n.into()));
+        }
+        t.insert(
+            "torrent_dir".into(),
+            Value::String(self.torrent_dir.to_string_lossy().into_owned()),
+        );
+        t.insert("use_pid_file".into(), Value::Boolean(self.use_pid_file));
+        if let Some(p) = &self.output_stats {
+            t.insert(
+                "output_stats".into(),
+                Value::String(p.to_string_lossy().into_owned()),
+            );
+        }
+        t.insert(
+            "notify_milestones".into(),
+            Value::Boolean(self.notify_milestones),
+        );
+        if let Some(k) = self.per_leecher_kib_s {
+            t.insert("per_leecher_kib_s".into(), Value::Integer(k.into()));
+        }
+        t.to_string()
+    }
+}
 
+/// Typed access to the config table, collecting what is wrong.
+struct Reader<'a> {
+    table: &'a toml::Table,
+    warnings: Vec<String>,
+}
+
+impl Reader<'_> {
+    fn get<T>(
+        &mut self,
+        key: &str,
+        expected: impl FnOnce() -> String,
+        convert: impl FnOnce(&toml::Value) -> Option<T>,
+    ) -> Option<T> {
+        let value = self.table.get(key)?;
+        let converted = convert(value);
+        if converted.is_none() {
+            self.warnings
+                .push(format!("`{key}` ignored: expected {}", expected()));
+        }
+        converted
+    }
+
+    fn int<T: TryFrom<i64>>(&mut self, key: &str, min: i64, max: i64) -> Option<T> {
+        self.get(
+            key,
+            || format!("an integer from {min} to {max}"),
+            |v| {
+                v.as_integer()
+                    .filter(|n| (min..=max).contains(n))
+                    .and_then(|n| T::try_from(n).ok())
+            },
+        )
+    }
+
+    fn string(&mut self, key: &str) -> Option<String> {
+        self.get(
+            key,
+            || String::from("a string"),
+            |v| v.as_str().map(String::from),
+        )
+    }
+
+    fn boolean(&mut self, key: &str) -> Option<bool> {
+        self.get(key, || String::from("true or false"), toml::Value::as_bool)
+    }
+}
+
+/// The emulated client, shared by every announce. Swapped whole on re-init and
+/// key renewal, so an announce always sees one consistent client.
+static CLIENT: ArcSwapOption<Client> = ArcSwapOption::const_empty();
+/// The task renewing the key, for clients whose profile asks for it.
+static RENEWER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+pub fn client() -> Option<Arc<Client>> {
+    CLIENT.load_full()
+}
+
+/// Build the emulated client from the config and install it. Returns a
+/// warning when the configured profile does not exist (Transmission is
+/// emulated instead). Must run inside the runtime: it (re)starts the key
+/// renewer when the profile has one.
+pub fn init_client(config: &Config) -> Option<String> {
+    let (client, warning) = build_client(&config.client);
     info!(
-        "Client {} (key: {}, peer ID: {})",
-        client.name,
-        KEY_HEX.load().as_str(),
-        client.peer_id
+        "Client {} (key: {:08X}, peer ID: {})",
+        client.name, client.key, client.peer_id
     );
-    let key_interval = client.key_refresh_every;
-    let mut guard = crate::CLIENT.write().await;
-    *guard = Some(client);
-    key_interval
+    let refresh = client.key_refresh_every;
+    CLIENT.store(Some(Arc::new(client)));
+    let mut renewer = RENEWER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(old) = renewer.take() {
+        old.abort();
+    }
+    if let Some(secs) = refresh.filter(|&s| s > 0) {
+        *renewer = Some(tokio::spawn(renew_key(u64::from(secs))));
+    }
+    warning
+}
+
+fn build_client(name: &str) -> (Client, Option<String>) {
+    if name.eq_ignore_ascii_case("auto") {
+        // The locally installed Transmission (or the nearest fallback),
+        // followed on each launch.
+        return (transmission::build_auto_client(), None);
+    }
+    match ClientVersion::from_str(name) {
+        Ok(version) => {
+            let mut c = Client::default();
+            c.build(version);
+            ensure_client_key(&mut c);
+            (c, None)
+        }
+        // An unbuilt default client would announce as "INVALID" with no
+        // User-Agent: a real client is the only safe fallback.
+        Err(_) => (
+            transmission::build_auto_client(),
+            Some(format!(
+                "unknown client `{name}`, emulating Transmission instead"
+            )),
+        ),
+    }
+}
+
+/// Renew the key on the profile's period, as the emulated client does.
+async fn renew_key(every_secs: u64) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(every_secs)).await;
+        if let Some(current) = CLIENT.load_full() {
+            let mut next = (*current).clone();
+            next.generate_key();
+            ensure_client_key(&mut next);
+            CLIENT.store(Some(Arc::new(next)));
+        }
+    }
 }
 
 /// Ensure the client carries a non-zero tracker key. fake-torrent-client's
 /// `generate_key()` can leave `key == 0` (it parses a hex string as decimal),
-/// and a constant zero key is a fingerprint. Generate a random non-zero u32.
-pub fn ensure_client_key(client: &mut fake_torrent_client::Client) {
+/// and a constant zero key is a fingerprint.
+pub fn ensure_client_key(client: &mut Client) {
     if client.key == 0 {
-        // non-zero: 1..=u32::MAX
         client.key = fastrand::u32(1..=u32::MAX);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{Config, anchor_to_config, default_torrent_dir};
-    use std::path::{Path, PathBuf};
+    use super::*;
 
-    #[test]
-    fn test_speed_ok() {
-        let mut cfg = Config::default();
-        assert!(cfg.speeds_ok());
-
-        cfg.min_upload_rate = 8192;
-        cfg.max_upload_rate = 8192;
-        assert!(cfg.speeds_ok());
-
-        cfg.min_upload_rate = 8192;
-        cfg.max_upload_rate = 4096;
-        assert!(!cfg.speeds_ok());
+    fn parse(text: &str) -> (Config, Vec<String>) {
+        Config::parse(text, Path::new("/home/u/.config/Mirage"))
     }
 
     #[test]
-    fn relative_torrent_dir_anchors_to_config_dir() {
-        let cfg = Path::new("/home/u/.config/Mirage/config.toml");
-        // A relative value resolves next to the config file, not the cwd.
+    fn empty_config_is_the_default() {
+        let (cfg, warnings) = parse("");
+        assert!(warnings.is_empty());
         assert_eq!(
-            anchor_to_config(cfg, PathBuf::from("torrents")),
+            cfg,
+            Config {
+                port: cfg.port,
+                ..Config::default()
+            }
+        );
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let (cfg, warnings) = parse(
+            r#"
+            client = "Qbittorrent_4_4_2"
+            port = 51413
+            min_upload_rate = 1000
+            max_upload_rate = 2000
+            min_download_rate = 3000
+            max_download_rate = 4000
+            numwant = 50
+            torrent_dir = "/data/TorrentDeTestPourMirage"
+            use_pid_file = true
+            output_stats = "stats.json"
+            notify_milestones = true
+            per_leecher_kib_s = 64
+            "#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.client, "Qbittorrent_4_4_2");
+        assert_eq!(cfg.port, 51413);
+        assert_eq!((cfg.min_upload_rate, cfg.max_upload_rate), (1000, 2000));
+        assert_eq!((cfg.min_download_rate, cfg.max_download_rate), (3000, 4000));
+        assert_eq!(cfg.numwant, Some(50));
+        assert_eq!(
+            cfg.torrent_dir,
+            PathBuf::from("/data/TorrentDeTestPourMirage")
+        );
+        assert!(cfg.use_pid_file && cfg.notify_milestones);
+        assert_eq!(
+            cfg.output_stats,
+            Some(PathBuf::from("/home/u/.config/Mirage/stats.json"))
+        );
+        assert_eq!(cfg.per_leecher_kib_s, Some(64));
+    }
+
+    #[test]
+    fn relative_paths_anchor_to_the_config_directory() {
+        let (cfg, _) = parse(r#"torrent_dir = "torrents""#);
+        assert_eq!(
+            cfg.torrent_dir,
             PathBuf::from("/home/u/.config/Mirage/torrents")
         );
     }
 
     #[test]
-    fn absolute_torrent_dir_passes_through() {
-        let cfg = Path::new("/home/u/.config/Mirage/config.toml");
-        let abs = PathBuf::from("/data/torrents");
-        assert_eq!(anchor_to_config(cfg, abs.clone()), abs);
+    fn bad_values_are_reported_and_the_rest_applies() {
+        let (cfg, warnings) = parse(
+            r#"
+            port = 70000
+            numwant = "many"
+            use_pid_file = "yes"
+            torrent-dir = "/typo"
+            max_upload_rate = 409600
+            "#,
+        );
+        assert_eq!(cfg.max_upload_rate, 409_600, "valid keys still apply");
+        assert_eq!(cfg.numwant, None);
+        assert!(!cfg.use_pid_file);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("`port`")));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unknown key `torrent-dir`"))
+        );
+    }
+
+    #[test]
+    fn inverted_bands_are_swapped() {
+        let (cfg, warnings) = parse("min_upload_rate = 9000\nmax_upload_rate = 1000");
+        assert_eq!((cfg.min_upload_rate, cfg.max_upload_rate), (1000, 9000));
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn invalid_toml_keeps_the_defaults() {
+        let (cfg, warnings) = parse("port = ");
+        assert_eq!(cfg.client, "auto");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("config ignored"));
+    }
+
+    #[test]
+    fn to_toml_round_trips() {
+        let cfg = Config {
+            client: String::from("Deluge_2_1_1"),
+            port: 6881,
+            numwant: Some(30),
+            torrent_dir: PathBuf::from("/srv/torrents \"quoted\""),
+            output_stats: Some(PathBuf::from("/var/www/mirage.json")),
+            per_leecher_kib_s: Some(16),
+            ..Config::default()
+        };
+        let (back, warnings) = parse(&cfg.to_toml());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn client_profiles() {
+        let (c, warning) = build_client("Qbittorrent_4_4_2");
+        assert!(warning.is_none());
+        assert!(c.user_agent.contains("qBittorrent"), "{}", c.user_agent);
+        assert_ne!(c.key, 0);
+
+        let (c, warning) = build_client("NoSuchClient_1_0");
+        assert!(warning.is_some());
+        assert!(c.peer_id.starts_with("-TR"), "falls back to Transmission");
+        assert!(c.user_agent.starts_with("Transmission/"));
     }
 
     #[test]
     fn default_torrent_dir_is_absolute_under_home() {
-        // The visible default must be absolute so it is cwd-independent.
-        // Guarded on HOME being set, which it is in the test runner.
         if std::env::var_os("HOME").is_some() {
             let dir = default_torrent_dir();
             assert!(dir.is_absolute());

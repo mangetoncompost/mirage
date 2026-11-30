@@ -21,10 +21,11 @@ use crossterm::{
 use std::io::{Write, stdout};
 use std::sync::Mutex;
 
-/// Enter the alternate screen, raw mode, hide the cursor, and DISABLE bracketed
-/// paste. Without the last one, pasting text into the window under raw mode
-/// streams raw bytes the key thread reads as commands (a pasted 'q' would quit,
-/// 'x' would remove a torrent) - disabling it makes a paste a no-op.
+/// Enter the alternate screen, raw mode, hide the cursor, and enable bracketed
+/// paste. Without it, a paste (or a file dropped on the window, which the
+/// terminal pastes as its path) would stream in as keys and fire commands: a
+/// `q` in a path would quit. With it, the key thread receives the paste whole
+/// and imports the dropped torrents.
 ///
 /// We clear AFTER entering the alt screen. `EnterAlternateScreen` preserves the
 /// cursor's row, so without `Clear(All)`+home the first frame paints wherever the
@@ -50,7 +51,7 @@ fn enter_screen() {
         Clear(ClearType::All),
         MoveTo(0, 0),
         Hide,
-        DisableBracketedPaste,
+        EnableBracketedPaste,
     );
 }
 
@@ -101,7 +102,7 @@ pub fn restore() {
     let _ = disable_raw_mode();
     let _ = execute!(
         o,
-        EnableBracketedPaste,
+        DisableBracketedPaste,
         ResetColor,
         Show,
         LeaveAlternateScreen
@@ -128,8 +129,8 @@ pub fn queue_clipboard(b64: String) {
 /// OSC 9 escape, the most widely supported terminal-notification convention
 /// (iTerm2, Ghostty, WezTerm, Windows Terminal). Terminals that do not parse it
 /// ignore the bytes, so this is silent on unsupported terminals and never bells.
-/// Off by default: nothing is queued unless `notify_terminal` is enabled in the
-/// config. See `ui::mod::render_once`.
+/// Off by default: nothing is queued unless `notify_milestones` is enabled in
+/// the config. See `ui::mod::render_once`.
 static NOTIFY_PENDING: Mutex<Option<String>> = Mutex::new(None);
 
 /// Queue a one-line desktop notification for the next paint. The caller is

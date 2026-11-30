@@ -10,7 +10,6 @@
 //! origin is fixed for the process), which keeps the X axis stable and
 //! deterministic regardless of the exact tick the sample landed on.
 
-use once_cell::sync::Lazy;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const CAP: usize = 600;
 
 /// `(seconds_since_started, cumulative_uploaded_bytes)` samples, oldest first.
-static UPLOADED_HIST: Lazy<Mutex<VecDeque<(i64, u64)>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(CAP)));
+static UPLOADED_HIST: Mutex<VecDeque<(i64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Highest instantaneous *single-torrent* upload speed (bytes/s) seen this
 /// session. Used as a stable denominator for the per-row speed meter so the bars

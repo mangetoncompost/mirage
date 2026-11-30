@@ -1,14 +1,15 @@
 // https://wiki.theory.org/BitTorrentSpecification#Metainfo_File_Structure
 // https://wiki.theory.org/BitTorrent_Tracker_Protocol
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::trace;
 
-use crate::announcer::tracker::is_supported_url;
-use crate::bencode::{BencodeDecoder, BencodeDecoderError, BencodeValue, encode_bencode_value};
-use crate::utils::{get_sha1, percent_encoding};
+use crate::announcer::is_supported_url;
+use crate::bencode::{BencodeDecoder, BencodeDecoderError, BencodeValue};
+use crate::utils::{get_sha1, json_string, percent_encoding, redact_url};
 
 /// Global upload-speed multiplier ladder, shared lock-free by the render path
 /// (display) and the announce path (declared integral). The UP/DOWN arrow keys
@@ -23,6 +24,10 @@ use crate::utils::{get_sha1, percent_encoding};
 pub const SPEED_STEPS: [f64; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 const DEFAULT_STEP: usize = 2; // == 1.0
 pub static SPEED_STEP_IDX: AtomicUsize = AtomicUsize::new(DEFAULT_STEP);
+
+/// A `.torrent` is metadata: even a huge torrent's piece list stays well under
+/// this. Anything bigger is not a torrent file, and is not read into memory.
+pub const MAX_TORRENT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Current global speed multiplier. `Relaxed` is correct: a lone scalar with no
 /// other memory published alongside it; a one-frame-late read is harmless.
@@ -60,42 +65,28 @@ pub enum TorrentError {
     Utf8ConversionError(&'static str),
 }
 
-// Implement the Display trait for TorrentError
 impl fmt::Display for TorrentError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            TorrentError::BencodeError(e) => write!(f, "Bencode decoding error: {:?}", e),
-            TorrentError::MissingField(field) => write!(f, "Missing required field: {}", field),
-            TorrentError::InvalidFieldType(field) => write!(f, "Invalid type for field: {}", field),
-            TorrentError::ParseError(msg) => write!(f, "Parsing error: {}", msg),
-            TorrentError::Utf8ConversionError(field) => {
-                write!(f, "UTF-8 conversion error for field: {}", field)
-            }
+            TorrentError::BencodeError(e) => write!(f, "not a torrent file ({e})"),
+            TorrentError::MissingField(field) => write!(f, "missing {field}"),
+            TorrentError::InvalidFieldType(field) => write!(f, "invalid {field}"),
+            TorrentError::ParseError(msg) => write!(f, "{msg}"),
+            TorrentError::Utf8ConversionError(field) => write!(f, "{field} is not UTF-8"),
         }
     }
 }
 
-// Convert BencodeDecoderError to TorrentError
 impl From<BencodeDecoderError> for TorrentError {
     fn from(err: BencodeDecoderError) -> Self {
         TorrentError::BencodeError(err)
     }
 }
 
-// #[derive(Debug, PartialEq, Eq, Clone)]
-// pub struct Peer {
-//     /// A string of length 20 which this peer uses as its id. This field will be `None` for compact peer info.
-//     pub id: Option<String>,
-//     /// peer's IP address either IPv6 (hexed) or IPv4 (dotted quad) or DNS name (string)
-//     pub ip: String,
-//     /// peer's port number
-//     pub port: i64,
-// }
-
 /// Per-torrent simulated download phase. A real BitTorrent client leeches a
 /// file (left>0, downloaded growing) before it can seed it; declaring upload on
 /// a file you never downloaded is the classic ratio-cheat tell. We model that
-/// progression. `Eq`-safe (no f64) so `Torrent`'s derive still compiles.
+/// progression.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum DownloadState {
     /// Still leeching: `downloaded` bytes acquired so far (0 <= downloaded < length).
@@ -104,55 +95,75 @@ pub enum DownloadState {
     Seeding,
 }
 
-/// To only keep minimal torrent info in RAM. Info are ised in:
-/// - the announcer (info hash, urls, name in log, sizes, downloaded, uploaded, interval, last_announce, seeders, leechers)
-/// - web UI (info hash, name, size, downloaded, uploaded, seeders, leechers, is private, is a folder, path)
-#[derive(Debug, PartialEq, Eq, Clone)]
+/// Why the next announce is due when it is, shown by the Schedule ledger.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScheduleReason {
+    /// A `started` or `completed` event is pending.
+    Event,
+    /// The tracker's own interval.
+    Interval,
+    /// Shortly after `started`, so upload begins without waiting a full interval.
+    Warmup,
+    /// No leecher yet on a live swarm: look again sooner than the interval.
+    Recheck,
+    /// The last round failed: back off before trying again.
+    Retry,
+    /// Asked for from the dashboard (`f`).
+    Forced,
+}
+
+impl ScheduleReason {
+    /// Short label for the ledger column.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScheduleReason::Event => "event",
+            ScheduleReason::Interval => "interval",
+            ScheduleReason::Warmup => "warm-up",
+            ScheduleReason::Recheck => "re-check",
+            ScheduleReason::Retry => "retry",
+            ScheduleReason::Forced => "forced",
+        }
+    }
+}
+
+/// The torrent facts Mirage needs, plus its announce and simulation state.
+#[derive(Debug)]
 pub struct Torrent {
     pub name: String,
-    pub urls: Vec<String>, // aka. announce_list
+    /// Supported tracker URLs, deduplicated, announce-list first.
+    pub urls: Vec<String>,
     pub length: u64,
     pub private: bool,
-    // pub info_hash: String,
-    /// Total of fake uploaded data since the start of Mirage
-    pub uploaded: u64,
-    /// Last announce to the tracker
-    pub last_announce: std::time::Instant,
     pub info_hash: [u8; 20],
-    /// URL encoded hash thet is used to build the tracker query
+    /// URL-encoded info hash, built once for the HTTP query.
     pub info_hash_urlencoded: String,
-    /// Number of seeders, it is used on the web UI
+    /// Upload declared to the trackers since Mirage started.
+    pub uploaded: u64,
+    /// End of the last upload window a tracker accepted: the next announce
+    /// declares the area under the speed curve from here to its own start.
+    pub last_announce: Instant,
     pub seeders: u16,
-    /// Number of leechers, it is used on the web UI
     pub leechers: u16,
-    /// It is the next upload speed that will be announced. It is also used for UI display.
+    /// Instantaneous speed of the curve at the last announce, for the stats file.
     pub next_upload_speed: u32,
-    /// Current interval after the last annouce
+    /// Announce interval the trackers asked for (0 until one answers).
     pub interval: u64,
-    pub error_count: u16,
-    // pub creation_date: Option<DateTime<Local>>,
-    // pub comment: Option<String>,
-    // pub created_by: Option<String>,
-    pub encoding: Option<String>,
-
-    // for tracker response
-    /// (optional) Minimum announce interval. If present clients must not reannounce more frequently than this.
+    /// The trackers' `min interval`: never announce more often than this.
     pub min_interval: Option<u64>,
-    /// A string that the client should send back on its next announcements. If absent and a previous announce sent a tracker id, do not discard the old value; keep using it.
-    pub tracker_id: Option<String>,
-
-    /// Source file path (used for file watcher to identify torrents on removal)
-    pub source_path: Option<PathBuf>,
-
+    /// Consecutive failed rounds, which set the retry backoff.
+    pub error_count: u16,
+    /// When the next announce is due, and why.
+    pub next_announce: Instant,
+    pub schedule_reason: ScheduleReason,
+    /// Length of the current wait, for the countdown bars.
+    pub wait_secs: u64,
     /// Per-torrent seed selecting the phases (and small period jitter) of the
     /// sum-of-sines upload-speed curve, so torrents fluctuate independently.
     pub speed_seed: u64,
     /// Fixed monotonic time origin for the speed curve. Captured ONCE at
     /// construction and NEVER reset (unlike `last_announce`). The curve argument
-    /// is `origin.elapsed().as_secs_f64()`; the announce integral window is
-    /// `[t1 - last_announce.elapsed(), t1]` with `t1 = origin.elapsed()`.
-    pub origin: std::time::Instant,
-
+    /// is `origin.elapsed().as_secs_f64()`.
+    pub origin: Instant,
     /// Current download phase + accumulated downloaded bytes. Source of truth for
     /// declared_downloaded()/declared_left()/is_seeding().
     pub dl_state: DownloadState,
@@ -163,24 +174,13 @@ pub struct Torrent {
     /// Wall-clock anchor for the download accumulator. advance_download() credits
     /// only the real seconds since this instant, then resets it. Reset on
     /// persistence-load so downtime is NOT credited as progress.
-    pub dl_last_tick: std::time::Instant,
-    /// Transient (NOT persisted; init false). Set true only after a `completed`
-    /// announce gets a successful tracker response. Lets us RETRY `completed` on a
-    /// failed announce while never double-sending it after success.
+    pub dl_last_tick: Instant,
+    /// A tracker accepted `started` (so `stopped` is owed on removal and exit).
+    pub started_sent: bool,
+    /// A tracker accepted `completed`, or the torrent never downloaded in this
+    /// client (a torrent that starts complete must never send it).
     pub completed_sent: bool,
-    /// Optional cap on declared uploaded bytes (F2.2). When `uploaded >= target`,
-    /// `can_upload()` returns false and the torrent is silently capped - the
-    /// tracker never sees more than the goal. Persisted in state.json v2.
-    /// `None` = no cap (unlimited).
-    pub upload_target: Option<u64>,
-    /// Transient (NOT persisted; init 0). Why the current announce cadence is
-    /// what it is, stamped by the scheduler under the lock it already holds and
-    /// surfaced by the Schedule ledger (F3.3). See [`ScheduleReason`].
-    /// 0 = interval, 1 = warm-up, 2 = re-check, 3 = download-tick.
-    pub schedule_reason: u8,
-    /// Last announce wire snapshot: the outgoing request (URL or summary) and
-    /// the raw tracker response. Transient, not persisted. Updated by the
-    /// announcer on every successful or failed announce.
+    /// Last announce exchange, shown in the detail card's wire view.
     pub last_wire: Option<WireCapture>,
 }
 
@@ -195,38 +195,6 @@ pub struct WireCapture {
     pub status: String,
     /// Response body (HTTP, truncated + printable) or field summary (UDP).
     pub resp: String,
-}
-
-/// Cadence-reason codes stamped on [`Torrent::schedule_reason`]. Kept as a `u8`
-/// on the struct (not an enum field) so it stays `Eq`/`Clone` with zero cost and
-/// is trivially copied into the POD snapshot; this maps codes to labels.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ScheduleReason {
-    Interval = 0,
-    Warmup = 1,
-    Recheck = 2,
-    DownloadTick = 3,
-}
-
-impl ScheduleReason {
-    /// Map a stored `u8` back to a reason (unknown codes fall back to Interval).
-    pub fn from_u8(v: u8) -> ScheduleReason {
-        match v {
-            1 => ScheduleReason::Warmup,
-            2 => ScheduleReason::Recheck,
-            3 => ScheduleReason::DownloadTick,
-            _ => ScheduleReason::Interval,
-        }
-    }
-    /// Short label for the ledger column.
-    pub fn label(self) -> &'static str {
-        match self {
-            ScheduleReason::Interval => "interval",
-            ScheduleReason::Warmup => "warm-up",
-            ScheduleReason::Recheck => "re-check",
-            ScheduleReason::DownloadTick => "dl-tick",
-        }
-    }
 }
 
 /// Oscillation periods (seconds) and their amplitude weights for the fake
@@ -250,8 +218,8 @@ fn speed_phase(seed: u64, i: usize) -> f64 {
 
 /// Per-(torrent, component) effective angular frequency. The period is jittered
 /// by up to +/-6% per seed/component so no two torrents share a clean harmonic
-/// spectrum (defeats trivial FFT fingerprinting). Each component stays a single
-/// sine, so the closed-form integral is unaffected.
+/// spectrum. Each component stays a single sine, so the closed-form integral is
+/// unaffected.
 #[inline]
 fn speed_omega(seed: u64, i: usize) -> f64 {
     let h = seed
@@ -263,9 +231,23 @@ fn speed_omega(seed: u64, i: usize) -> f64 {
 }
 
 impl Torrent {
-    /// Tells if we can announce to tracker(s) depending on the last announce
-    pub fn should_announce(&self) -> bool {
-        self.last_announce.elapsed().as_secs() >= self.interval
+    /// Is the next announce due?
+    pub fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_announce
+    }
+
+    /// Schedule the next announce `secs` from now.
+    pub fn schedule_in(&mut self, secs: u64, reason: ScheduleReason) {
+        self.next_announce = Instant::now() + Duration::from_secs(secs);
+        self.wait_secs = secs;
+        self.schedule_reason = reason;
+    }
+
+    /// Whole seconds until the next announce (0 when due).
+    pub fn secs_to_announce(&self) -> u64 {
+        self.next_announce
+            .saturating_duration_since(Instant::now())
+            .as_secs()
     }
 
     /// Tells if we can declare upload: only once we are SEEDING (finished the
@@ -274,27 +256,13 @@ impl Torrent {
     /// integrate early-return 0 when !can_upload(), so a Downloading torrent
     /// declares uploaded=0 everywhere automatically.
     pub fn can_upload(&self) -> bool {
-        if crate::control::is_paused() {
-            return false;
-        }
-        if !self.is_seeding() {
-            return false;
-        }
-        // F2.2 ratio cap: if a target was set and already met, stop uploading.
-        if self.upload_target.is_some_and(|t| self.uploaded >= t) {
+        if crate::control::is_paused() || !self.is_seeding() {
             return false;
         }
         (self.seeders > 0 && self.leechers > 0) || self.leechers > 1
     }
 
-    /// Set or clear the per-torrent upload target (F2.2). Called from the engine
-    /// on Cmd::SetRatioTarget, under the torrent's own Mutex (never under TORRENTS).
-    pub fn set_upload_target(&mut self, target: Option<u64>) {
-        self.upload_target = target;
-    }
-
     /// Draw the per-torrent simulated download rate (bytes/s, >= 1) from config.
-    /// Falls back to a sane band if CONFIG isn't set (some unit tests).
     fn pick_dl_rate() -> u64 {
         let cfg = crate::CONFIG.load();
         let lo = (cfg.min_download_rate as u64).max(1);
@@ -304,7 +272,7 @@ impl Torrent {
 
     /// Initial phase for a freshly parsed torrent (no persistence applied yet):
     /// a 0-length torrent is instantly Seeding, otherwise Downloading from 0.
-    fn initial_dl_state(length: u64) -> DownloadState {
+    pub fn initial_dl_state(length: u64) -> DownloadState {
         if length == 0 {
             DownloadState::Seeding
         } else {
@@ -315,13 +283,12 @@ impl Torrent {
     /// Advance the simulated download by the real time elapsed since
     /// `dl_last_tick`, at the fixed `dl_rate`. Monotone, saturating, clamped to
     /// `length`. Returns true EXACTLY on the Downloading->Seeding transition (the
-    /// call that crosses length) so the caller fires event=completed once.
-    /// Idempotent once Seeding (returns false). This is the ONLY place
-    /// `downloaded` is mutated.
+    /// call that crosses length). Idempotent once Seeding (returns false). This
+    /// is the ONLY place `downloaded` is mutated.
     pub fn advance_download(&mut self) -> bool {
         if let DownloadState::Downloading { downloaded } = self.dl_state {
             let secs = self.dl_last_tick.elapsed().as_secs_f64();
-            self.dl_last_tick = std::time::Instant::now();
+            self.dl_last_tick = Instant::now();
             let gained = (secs * self.dl_rate as f64) as u64; // dl_rate >= 1
             let new = downloaded.saturating_add(gained).min(self.length);
             if new >= self.length {
@@ -331,6 +298,16 @@ impl Torrent {
             self.dl_state = DownloadState::Downloading { downloaded: new };
         }
         false
+    }
+
+    /// Seconds until the simulated download finishes (None once seeding).
+    pub fn secs_to_finish(&self) -> Option<u64> {
+        match self.dl_state {
+            DownloadState::Downloading { .. } => {
+                Some(self.declared_left().div_ceil(self.dl_rate.max(1)).max(1))
+            }
+            DownloadState::Seeding => None,
+        }
     }
 
     /// Bytes to declare as downloaded (== length once Seeding).
@@ -353,38 +330,30 @@ impl Torrent {
         matches!(self.dl_state, DownloadState::Seeding)
     }
 
-    pub fn uploaded(&mut self, min_speed: u32, available_speed: u32) -> u32 {
-        if self.can_upload() && (0 < min_speed && min_speed <= available_speed) {
-            // Inclusive upper bound: min_speed..=available_speed prevents an empty
-            // range panic when min_speed == available_speed.
-            self.next_upload_speed = fastrand::u32(min_speed..=available_speed);
-            self.next_upload_speed
-        } else {
-            0
-        }
-    }
-
+    /// Record the curve's instantaneous value, reported by the stats file.
     pub fn compute_speeds(&mut self) {
-        // The frozen random pick is gone: next_upload_speed is now just the
-        // current instantaneous value of the curve, kept for legacy JSON/log
-        // output (the declared bytes come from `integrate`, not this field).
         let t = self.origin.elapsed().as_secs_f64();
         // Clamp explicitly before the float→u32 cast: with max_upload_rate near
-        // u32::MAX and the 8× multiplier, speed_at can return ~3.4e10 which Rust
-        // saturates to u32::MAX, silently pinning the display value.
+        // u32::MAX and the 8× multiplier, speed_at can exceed u32::MAX.
         let speed = self.speed_at(t).round().min(u32::MAX as f64) as u32;
         self.next_upload_speed = speed;
-        let config = crate::CONFIG.load();
         trace!(
             torrent = %self.name,
-            min = config.min_upload_rate,
-            max = config.max_upload_rate,
             computed_speed = speed,
             can_upload = self.can_upload(),
             seeders = self.seeders,
             leechers = self.leechers,
             "compute_speeds"
         );
+    }
+
+    /// Upload accrued since the last accepted announce: the area under the
+    /// speed curve from `last_announce` to now. The next announce declares
+    /// exactly this, and the dashboard adds it to `uploaded` to climb live.
+    pub fn pending_upload(&self) -> u64 {
+        let t1 = self.origin.elapsed().as_secs_f64();
+        let t0 = (t1 - self.last_announce.elapsed().as_secs_f64()).max(0.0);
+        self.integrate(t0, t1).round().max(0.0) as u64
     }
 
     /// Swarm-proportional scaling factor in [0.0, 1.0], applied to the upload
@@ -395,8 +364,7 @@ impl Torrent {
     /// constant across an announce window (leechers only change at announce
     /// time), so multiplying it into BOTH `speed_at` and `integrate` keeps them
     /// exactly proportional - the same reasoning that lets `speed_multiplier`
-    /// commute with the integral. With the cap off it is the constant 1.0, so
-    /// numeric behaviour (and the curve test) is identical to before.
+    /// commute with the integral.
     pub fn swarm_factor(&self) -> f64 {
         let cfg = crate::CONFIG.load();
         let per_leecher = match cfg.per_leecher_kib_s {
@@ -433,8 +401,7 @@ impl Torrent {
         debug_assert!(SPEED_WEIGHTS.iter().sum::<f64>() <= 1.0 + 1e-9);
         // Scale by the global multiplier AFTER the [min,max] rounding guard, then
         // by the swarm factor. Both are the same scalars `integrate` applies, so
-        // display and declared stay exactly proportional. Both are 1.0 by default
-        // (non-TTY multiplier, cap off) → identical numeric behaviour to before.
+        // display and declared stay exactly proportional.
         s.clamp(min, max) * speed_multiplier() * self.swarm_factor()
     }
 
@@ -459,102 +426,58 @@ impl Torrent {
         }
         // Same global multiplier AND swarm factor as `speed_at`, applied to the
         // whole window. Both are linear factors and commute with integration, so
-        // declared bytes == area under the displayed (scaled) curve. The values
-        // in force when integrate() runs (announce time) scale the whole window;
-        // the bounded one-window discrepancy is accepted, as for the multiplier.
+        // declared bytes == area under the displayed (scaled) curve.
         area * speed_multiplier() * self.swarm_factor()
     }
 
-    // /// Load essential data from a parsed torrent using the full parsed torrent file. It reduces the RAM use to have smaller data
-    // pub fn from_torrent(torrent: Torrent) -> Self {
-    //     let hash_bytes = torrent.info_hash().expect("Cannot get torrent info hash");
-    //     let hash = hash_bytes.encode_hex::<String>();
-    //     //let hash = hash_bytes.???;
-    //     let private = torrent.info.private.is_some() && torrent.info.private == Some(1);
-    //     let mut t = Self {
-    //         name: torrent.info.name.clone(),
-    //         info_hash_urlencoded: String::with_capacity(64),
-    //         length: torrent.total_size,
-    //         last_announce: std::time::Instant::now(),
-    //         urls: Vec::new(),
-    //         info_hash: hash,
-    //         private,
-    //         downloaded: torrent.total_size,
-    //         uploaded: 0,
-    //         seeders: 0,
-    //         leechers: 0,
-    //         next_upload_speed: 0,
-    //         next_download_speed: 0,
-    //         interval: 4_294_967_295,
-    //         error_count: 0,
-    //     };
-    //     t.urls = torrent.get_urls();
-    //     t.info_hash_urlencoded = percent_encoding::percent_encode(
-    //         &hash_bytes,
-    //         crate::announcer::tracker::URL_ENCODE_RESERVED,
-    //     )
-    //     .to_string();
-    //     debug!("Torrent: {:?}", t);
-    //     t
-    // }
-
-    pub fn from_file(path: PathBuf) -> Result<Self, TorrentError> {
-        let data = std::fs::read(&path).map_err(|e| {
-            TorrentError::ParseError(format!("cannot read {}: {e}", path.display()))
-        })?;
-        let mut torrent = Self::from_bencode_bytes(&data)?;
-        torrent.source_path = Some(path);
-        Ok(torrent)
+    /// Read and parse a `.torrent` file, refusing anything too big to be one.
+    pub fn from_file(path: &Path) -> Result<Self, TorrentError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| TorrentError::ParseError(format!("cannot read: {e}")))?;
+        let mut data = Vec::new();
+        file.take(MAX_TORRENT_FILE_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| TorrentError::ParseError(format!("cannot read: {e}")))?;
+        if data.len() as u64 > MAX_TORRENT_FILE_BYTES {
+            return Err(TorrentError::ParseError(
+                "too large to be a torrent file".to_string(),
+            ));
+        }
+        Self::from_bencode_bytes(&data)
     }
 
+    /// One JSON object for the stats and export files. Tracker URLs are cut to
+    /// their origin: private trackers put the user's passkey in the path or the
+    /// query, and the stats file is meant to be served publicly.
     pub fn to_json(&self) -> String {
-        let mut result = String::with_capacity(256);
-        result.push_str("\t{\"name\": \"");
-        result.push_str(&self.name.replace("\"", "\\\""));
-        result.push_str("\", \"length\": ");
-        result.push_str(&self.length.to_string());
-        result.push_str(", \"private\": ");
-        result.push_str(&self.private.to_string());
-        result.push_str(", \"uploaded\": ");
-        result.push_str(&self.uploaded.to_string());
-        result.push_str(", \"seeders\": ");
-        result.push_str(&self.seeders.to_string());
-        result.push_str(", \"leechers\": ");
-        result.push_str(&self.leechers.to_string());
-        result.push_str(", \"next_upload_speed\": ");
-        result.push_str(&self.next_upload_speed.to_string());
-        result.push_str(", \"downloaded\": ");
-        result.push_str(&self.declared_downloaded().to_string());
-        result.push_str(", \"left\": ");
-        result.push_str(&self.declared_left().to_string());
-        result.push_str(", \"state\": \"");
-        result.push_str(if self.is_seeding() {
-            "seeding"
-        } else {
-            "downloading"
-        });
-        result.push_str("\", \"urls\": [");
-        for (index, url) in self.urls.iter().enumerate() {
-            if index > 0 {
-                result.push_str(", ");
-            }
-            result.push_str(&format!("\"{url}\""));
-        }
-        // Close unconditionally so an empty urls list produces valid JSON.
-        result.push_str("]}\n");
-        result
+        let urls: Vec<String> = self
+            .urls
+            .iter()
+            .map(|u| json_string(&redact_url(u)))
+            .collect();
+        format!(
+            "{{\"name\":{},\"length\":{},\"private\":{},\"uploaded\":{},\"seeders\":{},\
+             \"leechers\":{},\"next_upload_speed\":{},\"downloaded\":{},\"left\":{},\
+             \"state\":\"{}\",\"urls\":[{}]}}",
+            json_string(&self.name),
+            self.length,
+            self.private,
+            self.uploaded,
+            self.seeders,
+            self.leechers,
+            self.next_upload_speed,
+            self.declared_downloaded(),
+            self.declared_left(),
+            if self.is_seeding() {
+                "seeding"
+            } else {
+                "downloading"
+            },
+            urls.join(","),
+        )
     }
 
     /// Parses a raw bencoded .torrent file byte slice into a Torrent struct.
-    ///
-    /// This function decodes the Bencode structure, extracts relevant fields,
-    /// calculates the info hash, and initializes default values for other fields.
-    ///
-    /// # Arguments
-    /// * `bencode_data` - A byte slice containing the full bencoded .torrent file content.
-    ///
-    /// # Returns
-    /// A `Result` which is `Ok(Torrent)` on success or `Err(TorrentError)` on failure.
     pub fn from_bencode_bytes(bencode_data: &[u8]) -> Result<Self, TorrentError> {
         let mut decoder = BencodeDecoder::new(bencode_data);
         let (top_level_dict, info_span) = decoder.decode_top_level_with_info_span()?;
@@ -567,198 +490,165 @@ impl Torrent {
             ));
         }
 
-        // --- Extract announce URLs ---
-        let mut urls = Vec::new();
-        // Try to get 'announce-list' first (multi-tracker)
-        if let Some(BencodeValue::List(announce_list_bencode)) =
-            top_level_dict.get(b"announce-list".as_ref())
-        {
-            for tier in announce_list_bencode {
+        // --- Announce URLs: announce-list tiers first, then announce ---
+        let mut candidates: Vec<&[u8]> = Vec::new();
+        if let Some(BencodeValue::List(tiers)) = top_level_dict.get(b"announce-list".as_ref()) {
+            for tier in tiers {
                 if let BencodeValue::List(tier_urls) = tier {
-                    for url_bencode in tier_urls {
-                        if let BencodeValue::ByteString(url_bytes) = url_bencode {
-                            let url_str = std::str::from_utf8(url_bytes)
-                                .map_err(|_| {
-                                    TorrentError::Utf8ConversionError("announce-list URL")
-                                })?
-                                .to_string();
-                            if !urls.contains(&url_str) && is_supported_url(&url_str) {
-                                // Avoid duplicates
-                                urls.push(url_str);
-                            }
+                    for url in tier_urls {
+                        if let BencodeValue::ByteString(bytes) = url {
+                            candidates.push(bytes);
                         }
                     }
                 }
             }
         }
-
-        // Try to get 'announce' (single tracker), add if not already in urls
-        if let Some(BencodeValue::ByteString(announce_bytes)) =
-            top_level_dict.get(b"announce".as_ref())
-        {
-            let announce_str = std::str::from_utf8(announce_bytes)
-                .map_err(|_| TorrentError::Utf8ConversionError("announce URL"))?
-                .to_string();
-            if !urls.contains(&announce_str) && is_supported_url(&announce_str) {
-                // Avoid duplicates
-                urls.push(announce_str);
+        if let Some(BencodeValue::ByteString(bytes)) = top_level_dict.get(b"announce".as_ref()) {
+            candidates.push(bytes);
+        }
+        let mut urls: Vec<String> = Vec::new();
+        for bytes in candidates {
+            let url = std::str::from_utf8(bytes)
+                .map_err(|_| TorrentError::Utf8ConversionError("tracker URL"))?;
+            if !urls.iter().any(|u| u == url) && is_supported_url(url) {
+                urls.push(url.to_string());
             }
         }
-
         if urls.is_empty() {
-            return Err(TorrentError::MissingField("announce or announce-list"));
+            return Err(TorrentError::MissingField(
+                "a supported tracker URL (http, https or udp)",
+            ));
         }
 
-        // --- Extract 'info' dictionary and calculate info_hash ---
-        // `info_bytes_slice` is `&BencodeValue`
-        let info_bytes_slice = top_level_dict
+        // --- Info dictionary and its hash ---
+        let info_value = top_level_dict
             .get(b"info".as_ref())
             .ok_or(TorrentError::MissingField("info"))?;
-
-        // Ensure info_bytes_slice is indeed a dictionary before proceeding
-        let info_dict_map = match info_bytes_slice {
-            BencodeValue::Dictionary(dict) => dict, // `dict` here is `&BTreeMap`
-            _ => return Err(TorrentError::InvalidFieldType("info is not a dictionary")),
+        let info_dict_map = match info_value {
+            BencodeValue::Dictionary(dict) => dict,
+            _ => return Err(TorrentError::InvalidFieldType("info")),
         };
-
         // Hash the EXACT source bytes of the info dictionary, captured during
         // decode. Re-encoding the parsed dict would re-sort keys and canonicalize
         // integers, producing the wrong hash for any non-canonical (but valid)
-        // .torrent, which makes the tracker reject every announce and the torrent
-        // silently never earns ratio. Fall back to re-encoding only if the span
-        // is somehow absent (it never is when `info` exists).
-        let info_bencoded_raw: Vec<u8> = match info_span {
-            Some((start, end)) => bencode_data[start..end].to_vec(),
-            None => {
-                let mut buf = Vec::new();
-                encode_bencode_value(info_bytes_slice, &mut buf)?;
-                buf
-            }
-        };
-
-        let info_hash: [u8; 20] = get_sha1(&info_bencoded_raw);
+        // .torrent, which makes the tracker reject every announce. The span is
+        // always present when `info` is.
+        let (start, end) = info_span.ok_or(TorrentError::MissingField("info"))?;
+        let info_hash: [u8; 20] = get_sha1(&bencode_data[start..end]);
         let info_hash_urlencoded = percent_encoding(&info_hash);
 
-        // --- Decode 'info' dictionary content ---
-        // `info_dict_map` is already `&BTreeMap` from the match above, so we can use it directly.
-
-        let name_bytes = info_dict_map
-            .get(b"name".as_ref())
-            .ok_or(TorrentError::MissingField("info.name"))?;
-        let name = match name_bytes {
-            BencodeValue::ByteString(b) => {
+        let name = match info_dict_map.get(b"name".as_ref()) {
+            Some(BencodeValue::ByteString(b)) => {
                 let raw = std::str::from_utf8(b)
                     .map_err(|_| TorrentError::Utf8ConversionError("info.name"))?;
-                // A .torrent comes from an untrusted tracker. Strip control
-                // characters (CR/LF/ESC/etc.) at this trust boundary so a hostile
-                // name can never reach the terminal and reset the cursor, shift
-                // the layout, or run an escape sequence mid-paint. This single
-                // point covers the table, detail card, feed, JSON, and clipboard.
+                // A .torrent comes from an untrusted source. Strip control
+                // characters at this trust boundary so a hostile name can never
+                // reach the terminal and run an escape sequence mid-paint.
                 sanitize_name(raw)
             }
-            _ => return Err(TorrentError::InvalidFieldType("info.name")),
+            Some(_) => return Err(TorrentError::InvalidFieldType("info.name")),
+            None => return Err(TorrentError::MissingField("info.name")),
         };
 
         let mut total_length: u64 = 0;
-        let mut is_private = false;
-        let mut encoding_option: Option<String> = None;
-
-        // Handle 'length' for single-file torrents
         if let Some(BencodeValue::Integer(len)) = info_dict_map.get(b"length".as_ref()) {
-            if *len < 0 {
-                return Err(TorrentError::ParseError(
-                    "info.length is negative".to_string(),
-                ));
-            }
-            total_length = *len as u64;
+            total_length = u64::try_from(*len)
+                .map_err(|_| TorrentError::ParseError("info.length is negative".to_string()))?;
         }
-
-        // Handle 'files' for multi-file torrents
         if let Some(BencodeValue::List(files)) = info_dict_map.get(b"files".as_ref()) {
-            total_length = 0; // Reset if 'files' is present, sum up
+            total_length = 0;
             for file_entry in files {
-                if let BencodeValue::Dictionary(file_dict) = file_entry {
-                    if let Some(BencodeValue::Integer(file_len)) = file_dict.get(b"length".as_ref())
-                    {
-                        if *file_len < 0 {
-                            return Err(TorrentError::ParseError(
-                                "file.length is negative".to_string(),
-                            ));
-                        }
-                        // Reject overflow rather than panic (debug) or wrap
-                        // (release): a crafted multi-file torrent with lengths
-                        // near i64::MAX would otherwise produce a tiny wrong
-                        // total, corrupting left/ratio/state.
-                        total_length =
-                            total_length.checked_add(*file_len as u64).ok_or_else(|| {
-                                TorrentError::ParseError("total length overflow".to_string())
-                            })?;
-                    } else {
-                        return Err(TorrentError::MissingField(
-                            "file.length in multi-file torrent",
-                        ));
-                    }
-                } else {
-                    return Err(TorrentError::InvalidFieldType(
-                        "file entry in multi-file torrent",
-                    ));
-                }
+                let BencodeValue::Dictionary(file_dict) = file_entry else {
+                    return Err(TorrentError::InvalidFieldType("file entry"));
+                };
+                let Some(BencodeValue::Integer(file_len)) = file_dict.get(b"length".as_ref())
+                else {
+                    return Err(TorrentError::MissingField("file length"));
+                };
+                let file_len = u64::try_from(*file_len)
+                    .map_err(|_| TorrentError::ParseError("file length is negative".to_string()))?;
+                // Reject overflow rather than wrap: a crafted multi-file torrent
+                // would otherwise produce a tiny wrong total.
+                total_length = total_length
+                    .checked_add(file_len)
+                    .ok_or_else(|| TorrentError::ParseError("total length overflow".to_string()))?;
             }
         }
 
-        // Handle 'private' flag
-        if let Some(BencodeValue::Integer(private_val)) = info_dict_map.get(b"private".as_ref()) {
-            is_private = *private_val == 1;
-        }
+        let private = matches!(
+            info_dict_map.get(b"private".as_ref()),
+            Some(BencodeValue::Integer(1))
+        );
 
-        // Handle 'encoding'
-        if let Some(BencodeValue::ByteString(encoding_bytes)) =
-            top_level_dict.get(b"encoding".as_ref())
-        {
-            encoding_option = Some(
-                std::str::from_utf8(encoding_bytes)
-                    .map_err(|_| TorrentError::Utf8ConversionError("encoding"))?
-                    .to_string(),
-            );
-        }
-
+        let now = Instant::now();
         Ok(Torrent {
             name,
             urls,
             length: total_length,
-            private: is_private,
-            uploaded: 0,                   // Default value
-            last_announce: Instant::now(), // Default value
+            private,
             info_hash,
             info_hash_urlencoded,
-            seeders: 0,           // Default value
-            leechers: 0,          // Default value
-            next_upload_speed: 0, // Default value
-            interval: 0,          // Default value
-            error_count: 0,       // Default value
-            encoding: encoding_option,
-            min_interval: None, // Default value (from tracker response, not torrent file)
-            tracker_id: None,   // Default value (from tracker response, not torrent file)
-            source_path: None,  // Set by from_file() if loaded from disk
+            uploaded: 0,
+            last_announce: now,
+            seeders: 0,
+            leechers: 0,
+            next_upload_speed: 0,
+            interval: 0,
+            min_interval: None,
+            error_count: 0,
+            // `started` is due at once.
+            next_announce: now,
+            schedule_reason: ScheduleReason::Event,
+            wait_secs: 0,
             // fastrand::u64(..) (full range) never panics; the per-torrent seed
             // decouples each torrent's speed curve from the others.
             speed_seed: fastrand::u64(..),
-            origin: Instant::now(),
+            origin: now,
             dl_state: Self::initial_dl_state(total_length),
             dl_rate: Self::pick_dl_rate(),
-            dl_last_tick: Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
+            dl_last_tick: now,
+            started_sent: false,
+            completed_sent: total_length == 0,
             last_wire: None,
         })
     }
 }
 
-// TODO: test tracker response "with d8:completei0e10:downloadedi0e10:incompletei1e8:intervali1922e12:min intervali961e5:peers6:<3A><><EFBFBD>m<EFBFBD><6D>e"
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A torrent for unit tests, without CONFIG-dependent draws.
+    pub(crate) fn sample(length: u64, dl_state: DownloadState) -> Torrent {
+        let now = Instant::now();
+        Torrent {
+            name: "sample".into(),
+            urls: vec!["http://t.example/announce".into()],
+            length,
+            private: false,
+            info_hash: [0xAB; 20],
+            info_hash_urlencoded: String::new(),
+            uploaded: 0,
+            last_announce: now,
+            seeders: 4,
+            leechers: 16,
+            next_upload_speed: 0,
+            interval: 1800,
+            min_interval: None,
+            error_count: 0,
+            next_announce: now,
+            schedule_reason: ScheduleReason::Event,
+            wait_secs: 0,
+            speed_seed: 0,
+            origin: now,
+            dl_state,
+            dl_rate: 1,
+            dl_last_tick: now,
+            started_sent: true,
+            completed_sent: matches!(dl_state, DownloadState::Seeding),
+            last_wire: None,
+        }
+    }
 
     #[test]
     fn info_hash_uses_source_bytes_not_reencode() {
@@ -766,39 +656,99 @@ mod tests {
         // appears before "length". Re-encoding would sort to
         // "d6:lengthi3e4:name3:fooe" and hash the wrong bytes. The parser must
         // hash the SOURCE info span "d4:name3:foo6:lengthi3e".
-        let announce = b"announce";
         let info_src = b"d4:name3:foo6:lengthi3ee";
         let mut data = Vec::new();
-        data.extend_from_slice(b"d");
-        // "announce" key + value (a supported http url)
-        data.extend_from_slice(b"8:announce");
-        let url = b"http://t.example/announce";
-        data.extend_from_slice(format!("{}:", url.len()).as_bytes());
-        data.extend_from_slice(url);
-        let _ = announce;
-        // "info" key + the non-canonical info dict (verbatim)
-        data.extend_from_slice(b"4:info");
+        data.extend_from_slice(b"d8:announce25:http://t.example/announce4:info");
         data.extend_from_slice(info_src);
         data.extend_from_slice(b"e");
 
         let t = Torrent::from_bencode_bytes(&data).expect("parses");
-        let expected = crate::utils::get_sha1(info_src);
+        assert_eq!(t.info_hash, crate::utils::get_sha1(info_src));
+        assert_eq!(t.name, "foo");
+        assert_eq!(t.length, 3);
+        assert!(!t.started_sent && !t.completed_sent);
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    /// Info hashes computed by Python's hashlib (tests/fixtures/README.md).
+    #[test]
+    fn fixture_single_file_matches_an_independent_hash() {
+        let t = Torrent::from_file(&fixture("TorrentDeTestPourMirage.torrent")).expect("parses");
         assert_eq!(
-            t.info_hash, expected,
-            "info_hash must be SHA-1 of the source info bytes, not a re-encode"
+            hex(&t.info_hash),
+            "3859c4f09198cf02c3eac1997d008e9c62c9964b"
         );
+        assert_eq!(t.name, "TorrentDeTestPourMirage");
+        assert_eq!(t.length, 1_048_576);
+        assert!(t.private);
+        // The WSS tracker is dropped; the announce URL is not listed twice.
+        assert_eq!(
+            t.urls,
+            vec![
+                "https://tracker.example.org/announce",
+                "udp://tracker.example.net:6969/announce"
+            ]
+        );
+        assert_eq!(
+            t.info_hash_urlencoded,
+            crate::utils::percent_encoding(&t.info_hash)
+        );
+        assert!(!t.is_seeding(), "a new torrent starts downloading");
+        assert_eq!(t.declared_left(), 1_048_576);
+    }
+
+    #[test]
+    fn fixture_multi_file_matches_an_independent_hash() {
+        let t = Torrent::from_file(&fixture("TorrentDeTestPourMirage-multifile.torrent"))
+            .expect("parses");
+        assert_eq!(
+            hex(&t.info_hash),
+            "ccf59c68b0c2bcf8d6b9fbf9b1f00fc27ac678fc"
+        );
+        assert_eq!(t.name, "TorrentDeTestPourMirage");
+        assert_eq!(t.length, 1_000_000, "the files' lengths add up");
+        assert!(!t.private);
+        assert_eq!(t.urls, vec!["http://tracker.example.org:8080/announce"]);
+    }
+
+    #[test]
+    fn every_truncation_of_a_fixture_is_rejected_cleanly() {
+        let data = std::fs::read(fixture("TorrentDeTestPourMirage.torrent")).unwrap();
+        for len in 0..data.len() {
+            assert!(
+                Torrent::from_bencode_bytes(&data[..len]).is_err(),
+                "a torrent cut at {len} bytes must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_too_large_to_be_a_torrent_is_not_read() {
+        let path = std::env::temp_dir().join(format!("mirage-huge-{}.torrent", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_TORRENT_FILE_BYTES + 1).unwrap(); // sparse: no disk used
+        let err = Torrent::from_file(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 
     #[test]
     fn multifile_length_overflow_is_rejected() {
-        // Three files each at i64::MAX overflow the u64 sum (2*i64::MAX fits in
-        // u64, but 3*i64::MAX does not). Build a multi-file info dict.
+        // Three files each at i64::MAX overflow the u64 sum.
         let big = i64::MAX.to_string();
         let file = format!("d6:lengthi{big}ee");
         let info = format!("d5:filesl{file}{file}{file}e4:name1:xe");
         let data = format!("d8:announce25:http://t.example/announce4:info{info}e");
-        let r = Torrent::from_bencode_bytes(data.as_bytes());
-        assert!(r.is_err(), "overflowing multi-file total must be rejected");
+        assert!(Torrent::from_bencode_bytes(data.as_bytes()).is_err());
     }
 
     #[test]
@@ -810,80 +760,85 @@ mod tests {
     }
 
     #[test]
+    fn torrent_without_supported_tracker_is_rejected() {
+        let data = b"d8:announce24:wss://t.example/announce4:infod6:lengthi3e4:name3:fooee";
+        assert!(matches!(
+            Torrent::from_bencode_bytes(data),
+            Err(TorrentError::MissingField(_))
+        ));
+    }
+
+    #[test]
+    fn announce_list_comes_first_and_duplicates_are_dropped() {
+        let data = b"d8:announce25:http://b.example/announce13:announce-listll25:http://a.example/announceel25:http://b.example/announceee4:infod6:lengthi3e4:name3:fooee";
+        let t = Torrent::from_bencode_bytes(data).expect("parses");
+        assert_eq!(
+            t.urls,
+            vec!["http://a.example/announce", "http://b.example/announce"]
+        );
+    }
+
+    #[test]
+    fn empty_torrent_starts_seeding_and_never_owes_completed() {
+        let data = b"d8:announce25:http://t.example/announce4:infod6:lengthi0e4:name3:fooee";
+        let t = Torrent::from_bencode_bytes(data).expect("parses");
+        assert!(t.is_seeding());
+        assert!(
+            t.completed_sent,
+            "a torrent that starts complete never sends completed"
+        );
+    }
+
+    #[test]
     fn sanitize_name_strips_control_chars_keeps_unicode() {
         assert_eq!(sanitize_name("evil\rX"), "evilX");
         assert_eq!(sanitize_name("\x1b[2Jclear"), "[2Jclear");
         assert_eq!(sanitize_name("a\nb\tc"), "abc");
-        // Printable Unicode (accents, CJK) is preserved.
         assert_eq!(sanitize_name("ubuntu-é-日本"), "ubuntu-é-日本");
-        // No control char => unchanged.
         assert_eq!(sanitize_name("linuxmint-22.1"), "linuxmint-22.1");
     }
 
-    /// Minimal Downloading torrent for download-phase tests (CONFIG-independent).
-    fn dl_torrent(length: u64, rate: u64) -> Torrent {
-        Torrent {
-            name: "dl".into(),
-            urls: vec![],
-            length,
-            private: false,
-            uploaded: 0,
-            last_announce: std::time::Instant::now(),
-            info_hash: [0; 20],
-            info_hash_urlencoded: String::new(),
-            seeders: 4,
-            leechers: 16,
-            next_upload_speed: 0,
-            interval: 1800,
-            error_count: 0,
-            encoding: None,
-            min_interval: None,
-            tracker_id: None,
-            source_path: None,
-            speed_seed: 0,
-            origin: std::time::Instant::now(),
-            dl_state: Torrent::initial_dl_state(length),
-            dl_rate: rate.max(1),
-            dl_last_tick: std::time::Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
-            last_wire: None,
-        }
+    #[test]
+    fn json_escapes_names_and_hides_passkeys() {
+        let mut t = sample(10, DownloadState::Seeding);
+        t.name = "a \"quoted\" \\ name".into();
+        t.urls = vec!["https://t.example/abcdef0123/announce?passkey=secret".into()];
+        let json = t.to_json();
+        assert!(json.contains(r#""name":"a \"quoted\" \\ name""#), "{json}");
+        assert!(json.contains(r#""urls":["https://t.example"]"#), "{json}");
+        assert!(!json.contains("secret") && !json.contains("abcdef0123"));
     }
 
     #[test]
     fn advance_download_monotone_clamps_and_completes_once() {
-        let mut t = dl_torrent(1000, 400);
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        let done = t.advance_download(); // ~440 bytes, not done
-        assert!(!done);
+        let mut t = sample(1000, DownloadState::Downloading { downloaded: 0 });
+        t.dl_rate = 400;
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!t.advance_download()); // ~440 bytes, not done
         assert!(
             matches!(t.dl_state, DownloadState::Downloading { downloaded } if downloaded > 0 && downloaded < 1000)
         );
-        // Force completion: a long elapsed crosses length.
         t.dl_rate = 1_000_000;
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
         assert!(t.advance_download()); // crosses -> Seeding, returns true ONCE
         assert!(t.is_seeding());
         assert_eq!(t.declared_downloaded(), 1000);
         assert_eq!(t.declared_left(), 0);
         assert!(!t.advance_download()); // idempotent once Seeding
+        assert_eq!(t.secs_to_finish(), None);
     }
 
     #[test]
-    fn zero_length_starts_seeding() {
-        let mut t = dl_torrent(0, 1000);
-        assert!(t.is_seeding());
-        assert!(!t.advance_download());
-        assert_eq!(t.declared_left(), 0);
-        assert_eq!(t.declared_downloaded(), 0);
+    fn secs_to_finish_rounds_up() {
+        let mut t = sample(1000, DownloadState::Downloading { downloaded: 0 });
+        t.dl_rate = 300;
+        assert_eq!(t.secs_to_finish(), Some(4));
     }
 
     #[test]
     fn declared_left_never_underflows() {
         for d in [0u64, 500, 1000] {
-            let mut t = dl_torrent(1000, 1);
+            let mut t = sample(1000, DownloadState::Seeding);
             t.dl_state = if d >= 1000 {
                 DownloadState::Seeding
             } else {
@@ -894,17 +849,35 @@ mod tests {
     }
 
     #[test]
-    fn can_upload_requires_seeding() {
-        let mut t = dl_torrent(1000, 1); // Downloading, 16 leechers
+    fn can_upload_requires_seeding_and_leechers() {
+        let mut t = sample(1000, DownloadState::Downloading { downloaded: 0 });
         assert!(!t.can_upload(), "must not upload while downloading");
         t.dl_state = DownloadState::Seeding;
         assert!(t.can_upload(), "can upload once seeding with leechers");
+        t.seeders = 0;
+        t.leechers = 1;
+        assert!(!t.can_upload());
+        t.leechers = 5;
+        assert!(t.can_upload());
+        t.leechers = 0;
+        t.seeders = 1;
+        assert!(!t.can_upload());
+    }
+
+    #[test]
+    fn schedule_in_sets_the_countdown() {
+        let mut t = sample(1000, DownloadState::Seeding);
+        t.schedule_in(120, ScheduleReason::Retry);
+        assert!(!t.is_due(Instant::now()));
+        assert!((119..=120).contains(&t.secs_to_announce()));
+        assert_eq!(t.wait_secs, 120);
+        assert_eq!(t.schedule_reason, ScheduleReason::Retry);
+        t.schedule_in(0, ScheduleReason::Event);
+        assert!(t.is_due(Instant::now()));
     }
 
     #[test]
     fn test_speed_curve_integral_matches_trapezoid_and_bounds() {
-        // CONFIG is a global OnceCell; set it once (tolerate "already set" - we
-        // read min/max back from whatever won the race).
         let cfg = crate::config::Config {
             min_upload_rate: 1_048_576,  // 1 MiB/s
             max_upload_rate: 10_485_760, // 10 MiB/s
@@ -914,34 +887,8 @@ mod tests {
         let cfg = crate::CONFIG.load();
         let (min, max) = (cfg.min_upload_rate as f64, cfg.max_upload_rate as f64);
 
-        let mut t = Torrent {
-            name: String::from("curve"),
-            length: 262144,
-            private: false,
-            uploaded: 0,
-            last_announce: std::time::Instant::now(),
-            info_hash: [0; 20],
-            info_hash_urlencoded: String::from("01234567"),
-            seeders: 4,
-            leechers: 16, // can_upload() == true
-            next_upload_speed: 0,
-            interval: 1800,
-            urls: Vec::new(),
-            error_count: 0,
-            encoding: None,
-            min_interval: None,
-            tracker_id: None,
-            source_path: None,
-            speed_seed: 0xDEAD_BEEF_CAFE_F00D,
-            origin: std::time::Instant::now(),
-            dl_state: DownloadState::Seeding,
-            dl_rate: 1_048_576,
-            dl_last_tick: std::time::Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
-            last_wire: None,
-        };
+        let mut t = sample(262_144, DownloadState::Seeding);
+        t.speed_seed = 0xDEAD_BEEF_CAFE_F00D;
         assert!(t.can_upload());
 
         // (a) Closed-form integral vs a fine trapezoidal numeric integral over a
@@ -973,41 +920,29 @@ mod tests {
         assert_eq!(t.integrate(10.0, 10.0), 0.0);
         assert_eq!(t.integrate(20.0, 10.0), 0.0);
 
-        // (c2) Swarm-proportional cap. With the cap off (default) the factor is
-        // exactly 1.0. Turn it on and verify it scales linearly with leechers,
-        // saturates at 1.0, and that speed_at/integrate stay proportional (the
-        // declared==area invariant) under a sub-1.0 factor.
+        // (c2) Swarm-proportional cap: off => factor 1.0; on => linear in
+        // leechers, saturating at 1.0, speed_at/integrate still proportional.
         assert_eq!(t.swarm_factor(), 1.0, "cap off => factor 1.0");
         let speed_full = t.speed_at(500.0);
         let area_full = t.integrate(0.0, 1800.0);
-        {
-            // 64 KiB/s per leecher, cap 10 MiB/s: saturates at 160 leechers.
-            let capped = crate::config::Config {
-                min_upload_rate: 1_048_576,
-                max_upload_rate: 10_485_760,
-                per_leecher_kib_s: Some(64),
-                ..crate::config::Config::default()
-            };
-            crate::CONFIG.store(std::sync::Arc::new(capped));
-        }
+        crate::CONFIG.store(std::sync::Arc::new(crate::config::Config {
+            min_upload_rate: 1_048_576,
+            max_upload_rate: 10_485_760,
+            per_leecher_kib_s: Some(64),
+            ..crate::config::Config::default()
+        }));
         // 16 leechers * 64 KiB/s = 1 MiB/s budget against a 10 MiB/s cap = 0.1.
         let f = t.swarm_factor();
         assert!((f - 0.1).abs() < 1e-9, "factor={f}");
-        // Both functions scaled by the same factor => still proportional.
         assert!((t.speed_at(500.0) - speed_full * f).abs() < 1.0);
         assert!((t.integrate(0.0, 1800.0) - area_full * f).abs() / area_full.max(1.0) < 1e-6);
-        // Saturation: a huge swarm clamps to 1.0 (65535 * 64 KiB/s >> 10 MiB/s).
         t.leechers = u16::MAX;
         assert_eq!(t.swarm_factor(), 1.0, "huge swarm clamps to 1.0");
-        // Restore the uncapped config for any later assertions / other tests.
-        {
-            let restore = crate::config::Config {
-                min_upload_rate: 1_048_576,
-                max_upload_rate: 10_485_760,
-                ..crate::config::Config::default()
-            };
-            crate::CONFIG.store(std::sync::Arc::new(restore));
-        }
+        crate::CONFIG.store(std::sync::Arc::new(crate::config::Config {
+            min_upload_rate: 1_048_576,
+            max_upload_rate: 10_485_760,
+            ..crate::config::Config::default()
+        }));
         t.leechers = 16;
 
         // (d) Gating: no leechers => zero speed and zero area.
@@ -1016,85 +951,6 @@ mod tests {
         assert!(!t.can_upload());
         assert_eq!(t.speed_at(123.4), 0.0);
         assert_eq!(t.integrate(0.0, 1800.0), 0.0);
-    }
-
-    #[test]
-    fn test_can_download_or_upload() {
-        let mut t = Torrent {
-            name: String::from("Test torrent"),
-            length: 262144,
-            private: false,
-            uploaded: 0,
-            last_announce: std::time::Instant::now(),
-            info_hash: [0; 20],
-            info_hash_urlencoded: String::from("01234567"),
-            seeders: 0,
-            leechers: 1,
-            next_upload_speed: 0,
-            interval: 1800,
-            urls: Vec::with_capacity(0),
-            error_count: 0,
-            encoding: None,
-            min_interval: None,
-            tracker_id: None,
-            source_path: None,
-            speed_seed: 0,
-            origin: std::time::Instant::now(),
-            dl_state: DownloadState::Seeding,
-            dl_rate: 1_048_576,
-            dl_last_tick: std::time::Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
-            last_wire: None,
-        };
-        assert!(!t.can_upload());
-        t.leechers = 5;
-        assert!(t.can_upload());
-        t.leechers = 0;
-        t.seeders = 1;
-        assert!(!t.can_upload());
-        t.seeders = 4;
-        t.leechers = 8;
-        assert!(t.can_upload());
-    }
-
-    #[test]
-    fn test_get_average_speeds() {
-        let mut t = Torrent {
-            name: String::from("Test torrent"),
-            length: 262144,
-            private: false,
-            uploaded: 0,
-            last_announce: std::time::Instant::now(),
-            info_hash: [0; 20],
-            info_hash_urlencoded: String::from("01234567"),
-            seeders: 4,
-            leechers: 16,
-            next_upload_speed: 0,
-            interval: 1800,
-            urls: Vec::with_capacity(0),
-            error_count: 0,
-            encoding: None,
-            min_interval: None,
-            tracker_id: None,
-            source_path: None,
-            speed_seed: 0,
-            origin: std::time::Instant::now(),
-            dl_state: DownloadState::Seeding,
-            dl_rate: 1_048_576,
-            dl_last_tick: std::time::Instant::now(),
-            completed_sent: false,
-            upload_target: None,
-            schedule_reason: 0,
-            last_wire: None,
-        };
-        let speed = t.uploaded(16, 64);
-        assert!(speed > 0);
-        t.interval = 1;
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        assert!((16..=64).contains(&speed));
-        let speed = t.uploaded(16, 64);
-        assert!((16..=64).contains(&speed));
+        assert_eq!(t.pending_upload(), 0);
     }
 }

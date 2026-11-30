@@ -1,325 +1,271 @@
-#![allow(non_snake_case)]
+//! Mirage: announces fake BitTorrent upload to trackers, with a live dashboard.
+//! This file wires the pieces together: command line, startup, shutdown.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use fake_torrent_client::Client;
-use once_cell::sync::Lazy;
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell, RwLock};
-use tokio::time::Duration;
-use tracing::{self, error, info, warn};
-use utils::format_bytes;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
 
-pub(crate) use crate::announcer::scheduler::run as run_announcer;
 use crate::config::Config;
-use crate::torrent::Torrent;
+use crate::directory::{Folder, Imported};
+use crate::ui::{EventKind, emit};
 
 mod announcer;
-pub mod bencode;
+mod bencode;
+mod cli;
 mod config;
 mod control;
 mod directory;
 mod engine;
-pub mod json_output;
+mod json_output;
+mod registry;
 mod state;
-pub mod torrent;
+mod torrent;
 mod transmission;
 mod ui;
 mod utils;
-mod watcher;
 
-static STARTED: OnceCell<chrono::DateTime<chrono::Utc>> = OnceCell::const_new();
-/// Live, lock-free swappable config: the dashboard's Speeds editor can change it
-/// at runtime and the announce hot path reads it with `CONFIG.load()`. Defaults
-/// until set in main.
-static CONFIG: Lazy<ArcSwap<Config>> = Lazy::new(|| ArcSwap::from_pointee(Config::default()));
-static CLIENT: RwLock<Option<Client>> = RwLock::const_new(None);
-/// Torrents are `Arc<Mutex<…>>` so the scheduler can clone the handles out under
-/// a short read lock and then announce (network I/O) holding ONLY each torrent's
-/// own mutex - never the outer `TORRENTS` read lock across an await. That keeps a
-/// `TORRENTS.write()` (add/remove) from freezing the announce loop + UI.
-static TORRENTS: RwLock<Vec<Arc<Mutex<Torrent>>>> = RwLock::const_new(Vec::new());
+/// When this session started.
+static STARTED: OnceLock<chrono::DateTime<chrono::Utc>> = OnceLock::new();
+/// The live config: the Speeds tab edits it, announces read it lock-free.
+static CONFIG: LazyLock<ArcSwap<Config>> =
+    LazyLock::new(|| ArcSwap::from_pointee(Config::default()));
 
-/// Handle of the currently-running key-renewer task. Replacing the client
-/// (`k` → ReinitClient) aborts the old renewer before spawning a new one, so we
-/// don't leak an immortal renewer task per re-init.
-static RENEWER: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> = std::sync::Mutex::new(None);
+/// How long the stopped announces may hold the exit.
+const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Spawn the key renewer, aborting any previous one first. Safe to call repeatedly.
-pub(crate) fn spawn_key_renewer(refresh_every: u16) {
-    if let Ok(mut g) = RENEWER.lock() {
-        if let Some(old) = g.take() {
-            old.abort();
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let run = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(cli::Cli::Run(run)) => run,
+        Ok(cli::Cli::Help) => {
+            println!("{}", cli::USAGE);
+            return ExitCode::SUCCESS;
         }
-        *g = Some(tokio::spawn(run_key_renewer(refresh_every)));
-    }
-}
-
-async fn run_key_renewer(refresh_every: u16) {
-    loop {
-        if let Some(client) = &mut *CLIENT.write().await {
-            client.generate_key();
-            // generate_key() can leave key == 0 (lib bug); keep it non-zero.
-            config::ensure_client_key(client);
+        Ok(cli::Cli::Version) => {
+            println!("mirage {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
         }
-        // std::thread::sleep(Duration::from_secs(u64::from(refresh_every)));
-        tokio::time::sleep(Duration::from_secs(u64::from(refresh_every))).await;
-    }
-}
-
-/// Parse CLI args. Only a config file can be there.
-pub(crate) fn parse_cli_args() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1); // Skip the program name
-
-    // Manually parse arguments
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-c" | "--config" => {
-                if let Some(path_str) = args.next() {
-                    return Some(PathBuf::from(path_str));
-                } else {
-                    tracing::error!("Missing value for -c/--config");
-                }
-            }
-            // Handle other arguments or positional arguments here
-            other_arg => {
-                tracing::error!("Warning: Unknown argument: {}, Ignoring", other_arg);
-            }
+        Err(e) => {
+            eprintln!("mirage: {e}\n\n{}", cli::USAGE);
+            return ExitCode::from(2);
         }
-    }
-    None
-}
+    };
 
-pub(crate) fn get_config_from_xdg() -> Option<PathBuf> {
-    #[cfg(unix)]
+    // The dashboard on an interactive terminal; plain logs otherwise. In
+    // dashboard mode no log subscriber is installed, so nothing written to
+    // the terminal can tear the frame; the event feed carries the news.
+    let tui = !run.add_only && ui::should_use_tui();
+    if !tui {
+        init_logs();
+    }
+
+    let config_path = run.config.clone().or_else(config::default_path);
+    let (config, mut warnings) = match &config_path {
+        Some(path) => Config::load(path),
+        None => (Config::default(), Vec::new()),
+    };
+    if let Some(path) = &run.config
+        && !path.exists()
     {
-        let xdg = xdg::BaseDirectories::with_prefix("Mirage");
-        match xdg.place_config_file("config.toml") {
-            Ok(path) => return Some(path),
-            Err(e) => tracing::error!("Cannot create config file: {e}"),
-        }
+        warnings.push(format!("{} not found, using defaults", path.display()));
     }
-    None
-}
-
-/// Entry point: the live super-shell dashboard on an interactive terminal, else
-/// classic `tracing` logs (see `ui::should_use_tui`). The macOS Mirage.app
-/// (scripts/make_app.sh) just opens this in Terminal.app.
-#[tokio::main]
-async fn main() {
-    //configure logger
-    let log_level = std::env::var("RUST_LOG").unwrap_or_else(|_| "trace".to_string());
-    let level = match log_level.to_lowercase().as_str() {
-        "error" => tracing::Level::ERROR,
-        "warn" => tracing::Level::WARN,
-        "info" => tracing::Level::INFO,
-        "debug" => tracing::Level::DEBUG,
-        _ => tracing::Level::TRACE,
-    };
-    // Live dashboard on an interactive TTY; classic tracing logs otherwise.
-    // In TUI mode we deliberately do NOT init the fmt subscriber so the tracing
-    // macros become no-ops and cannot corrupt the alternate screen - the event
-    // ring carries the signal in-UI instead.
-    let tui = ui::should_use_tui();
-    let _term_guard = if tui {
-        ui::install_panic_hook(); // BEFORE enter()
-        Some(ui::draw::TermGuard::enter())
-    } else {
-        tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_level(true)
-            .with_target(true)
-            .with_file(true)
-            .with_line_number(true)
-            .with_thread_ids(true)
-            .with_thread_names(true)
-            .init();
-        None
-    };
-
-    // get config path if possible
-    let mut config_path: Option<PathBuf> = parse_cli_args();
-    if config_path.is_none() {
-        config_path = get_config_from_xdg();
+    for warning in warnings {
+        warn!("config: {warning}");
+        emit(EventKind::Error, "config", warning);
     }
-
-    // load config from file or default
-    let config = if let Some(path) = config_path {
-        tracing::info!("Loading configuration from {}", path.display());
-        Config::load_from_file(&path).await
-    } else {
-        tracing::info!("Loading default configuration");
-        Config::default()
-    };
-
-    info!(
-        "Upload bandwidth: \u{2191} {} - {}",
-        format_bytes(config.min_upload_rate),
-        format_bytes(config.max_upload_rate)
-    );
-
     CONFIG.store(Arc::new(config.clone()));
-    if let Err(e) = STARTED.set(chrono::offset::Utc::now()) {
-        error!("Cannot set start time: {e}");
-        return;
+    let _ = STARTED.set(chrono::Utc::now());
+
+    let all_imported = import_files(&run.files, &config.torrent_dir);
+    if run.add_only {
+        return if all_imported {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
-    // schedule client refresh key if applicable
-    if let Some(refresh_every) = config::init_client(&config).await {
-        spawn_key_renewer(refresh_every);
-    }
-
-    directory::prepare_torrent_folder(config.torrent_dir.clone()).await;
-    let torrent_dir = config.torrent_dir.clone();
-    let count = directory::load_torrents(config.torrent_dir).await;
-    if count == 0 {
-        // In TUI mode, keep running on an empty list: the dashboard shows a
-        // first-run onboarding hint and the watcher hot-loads any .torrent
-        // dropped into torrent_dir, so a new user is never met with a window
-        // that opens and closes instantly. In non-TUI mode there is nothing to
-        // show and no key thread to add torrents, so exit with a clear message
-        // on stderr (tracing is silent in TUI mode, hence the explicit print).
-        if !tui {
-            eprintln!(
-                "No torrents found in {}. Drop a .torrent file there, or set \
-                 torrent_dir in your config (or the TORRENT_DIR env var), then \
-                 run again.",
-                torrent_dir.display()
-            );
-            return;
+    // One Mirage at a time: two would announce the same torrents under two
+    // peer ids and overwrite each other's state.
+    let _instance = match state::lock_instance() {
+        state::Instance::Acquired(lock) => Some(lock),
+        state::Instance::Running if run.files.is_empty() => {
+            eprintln!("Mirage is already running.");
+            return ExitCode::FAILURE;
         }
-        info!(
-            "No torrent yet; starting dashboard, watching {}",
-            torrent_dir.display()
-        );
-    }
-    let mut pid_file: Option<PathBuf> = None;
-    if config.use_pid_file {
-        // Create PID file
-        pid_file = write_pid_file().await;
-    }
-    let wait_time = announcer::tracker::announce_started().await;
+        state::Instance::Running => {
+            println!("Mirage is already running: it picks up the new torrents within seconds.");
+            return ExitCode::SUCCESS;
+        }
+        state::Instance::Unavailable(e) => {
+            warn!("No single-instance lock ({e}): make sure only one Mirage runs");
+            None
+        }
+    };
 
-    // Start file watcher for dynamic torrent management
-    let watch_dir = CONFIG.load().torrent_dir.clone();
-    tokio::spawn(async move {
-        watcher::watch_directory(watch_dir).await;
+    let terminal = tui.then(|| {
+        ui::install_panic_hook(); // before entering the alternate screen
+        ui::draw::TermGuard::enter()
     });
 
-    // Engine command channel so the dashboard's per-torrent keys (force / remove
-    // / re-init client / save config, etc.) reach the running engine. Drained by
-    // the shared processor; `control::send` is a no-op until this is set.
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<control::Cmd>();
+    if let Some(warning) = config::init_client(&config) {
+        warn!("{warning}");
+        emit(EventKind::Error, "client", warning);
+    }
+
+    let mut folder = Folder::new(config.torrent_dir.clone());
+    if let Err(e) = std::fs::create_dir_all(folder.dir()) {
+        warn!("Cannot create {}: {e}", folder.dir().display());
+    }
+    folder.scan();
+    let loaded = registry::all().len();
+    if loaded == 0 {
+        let hint = format!(
+            "No torrent yet: drop .torrent files into {}",
+            folder.dir().display()
+        );
+        info!("{hint}");
+        if !tui {
+            eprintln!("{hint}");
+        }
+    } else {
+        info!("{loaded} torrent(s) loaded from {}", folder.dir().display());
+    }
+    tokio::spawn(directory::watch(folder));
+
+    let pid_file = config.use_pid_file.then(write_pid_file).flatten();
+
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let _ = control::CMD.set(cmd_tx);
     tokio::spawn(engine::process_commands(cmd_rx));
 
-    // Live dashboard render task (TTY only) + shutdown signal it listens on.
-    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
-    // Key thread -> shutdown coordinator wake-up (TTY only). In raw mode Ctrl+C
-    // arrives as a key, not SIGINT, so the key thread pings this channel.
-    let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    // Lets the key thread leave its poll loop when shutdown comes from SIGINT.
-    let key_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-
+    // The key thread asks for shutdown through this channel: in raw mode,
+    // Ctrl+C is a key, not SIGINT.
+    let (quit_tx, quit_rx) = mpsc::unbounded_channel::<()>();
+    let (ui_stop_tx, ui_stop_rx) = tokio::sync::watch::channel(false);
+    let keys_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     if tui {
-        tokio::spawn(ui::run(sd_rx));
-        // TTY ONLY: never spawned in non-TTY mode, so SPEED_STEP_IDX stays at the
-        // default (x1.0) and behaviour is bit-identical to before there.
-        ui::keys::spawn(key_running.clone(), key_tx);
+        tokio::spawn(ui::run(ui_stop_rx));
+        ui::keys::spawn(keys_running.clone(), quit_tx);
     }
 
-    tokio::spawn(async move {
-        // Graceful exit on Ctrl+C (SIGINT, or the q / Ctrl+C-as-key the dashboard
-        // reads under raw mode), AND on SIGTERM (`kill`) / SIGHUP (the Terminal
-        // window is closed) - so closing the Mirage.app window still restores
-        // the terminal, announces STOPPED and saves state.
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-            let mut sighup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-            tokio::select! {
-                r = tokio::signal::ctrl_c() => { let _ = r; }
-                _ = sigterm.recv() => {}
-                _ = sighup.recv() => {}
-                _ = key_rx.recv() => {}
-            }
-        }
-        #[cfg(not(unix))]
-        tokio::select! {
-            r = tokio::signal::ctrl_c() => { let _ = r; }
-            _ = key_rx.recv() => {}
-        }
-        // Let the key thread leave its poll loop (exit(0) would kill it anyway).
-        key_running.store(false, std::sync::atomic::Ordering::Relaxed);
-        // Tear down the dashboard first so logs/exit messages land on the real
-        // screen. exit(0) skips Drop, so restore() must be called explicitly;
-        // it is idempotent, now also disables raw mode, and is safe even if the
-        // TUI never started.
-        let _ = sd_tx.send(true);
-        ui::draw::restore();
-        info!("Exiting...");
-        // Bound the STOPPED announce: it hits every tracker serially (up to ~60s
-        // HTTP / 30s UDP each), so a hung tracker must not delay exit forever.
-        // State is persisted regardless of whether the announce completed.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(8),
-            announcer::tracker::announce_stopped(),
-        )
-        .await;
-        // Persist final download phase so the next launch resumes correctly.
-        let _ = state::save().await;
-        if config.use_pid_file && pid_file.is_some() {
-            remove_pid_file(pid_file).await;
-        }
-        std::process::exit(0);
-    });
-
-    run_announcer(wait_time).await;
-}
-
-async fn write_pid_file() -> Option<PathBuf> {
-    #[cfg(not(unix))]
-    return None;
-    #[cfg(unix)]
-    match xdg::BaseDirectories::new().place_runtime_file("mirage.pid") {
-        Ok(file) => {
-            match tokio::fs::write(file.clone(), std::process::id().to_string().as_bytes()).await {
-                Ok(_) => Some(file),
-                Err(e) => {
-                    warn!("Cannot create PID file: {e}");
-                    None
-                }
-            }
-        }
-        Err(e) => {
-            warn!("Cannot create PID file: {e}");
-            None
-        }
+    tokio::select! {
+        _ = announcer::scheduler::run() => {}
+        _ = shutdown_requested(quit_rx) => {}
     }
-}
 
-async fn remove_pid_file(pid_file: Option<PathBuf>) {
+    keys_running.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = ui_stop_tx.send(true);
+    drop(terminal); // back to the normal screen before anything is printed
+    info!("Exiting: announcing stopped");
+    let slots = registry::close();
+    announcer::stop_all(&slots, STOP_TIMEOUT).await;
+    if let Err(e) = state::save(&slots).await {
+        warn!("Cannot save the state file: {e}");
+    }
+    json_output::write(&slots).await;
     if let Some(path) = pid_file {
-        let _ = tokio::fs::remove_file(path).await;
+        let _ = std::fs::remove_file(path);
+    }
+    ExitCode::SUCCESS
+}
+
+/// Plain logs for non-interactive runs, at the level `RUST_LOG` names
+/// (`error`, `warn`, `info`, `debug`, `trace`; `info` by default).
+fn init_logs() {
+    use tracing::Level;
+    let level = match std::env::var("RUST_LOG")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "error" => Level::ERROR,
+        "warn" => Level::WARN,
+        "debug" => Level::DEBUG,
+        "trace" => Level::TRACE,
+        _ => Level::INFO,
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_target(false)
+        .init();
+}
+
+/// Copy the torrents named on the command line into the folder. Returns
+/// whether every one made it.
+fn import_files(files: &[PathBuf], dir: &Path) -> bool {
+    let mut all_ok = true;
+    for file in files {
+        match directory::import(file, dir) {
+            Ok(Imported::Copied { name, .. }) => println!("Added {name}"),
+            Ok(Imported::AlreadyThere { name }) => println!("Already there: {name}"),
+            Err(e) => {
+                all_ok = false;
+                eprintln!("Cannot add {}: {e}", file.display());
+                emit(
+                    EventKind::Error,
+                    &file.file_name().unwrap_or_default().to_string_lossy(),
+                    e,
+                );
+            }
+        }
+    }
+    all_ok
+}
+
+/// Resolves on Ctrl+C, `q`, SIGTERM (`kill`) or SIGHUP (the terminal window
+/// closed), so every way out announces stopped and saves the state.
+async fn shutdown_requested(mut quit: mpsc::UnboundedReceiver<()>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{Signal, SignalKind, signal};
+        async fn next(signal: &mut Option<Signal>) {
+            match signal {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending().await,
+            }
+        }
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            Ok(()) = tokio::signal::ctrl_c() => {}
+            Some(()) = quit.recv() => {}
+            _ = next(&mut term) => {}
+            _ = next(&mut hup) => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::select! {
+        Ok(()) = tokio::signal::ctrl_c() => {}
+        Some(()) = quit.recv() => {}
+        else => std::future::pending::<()>().await,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::env;
-
-    /// Test if it creates the torrent directory and do not panic when it exists
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn test_torrent_directory() {
-        let mut dir = env::temp_dir();
-        dir.push("mirage-test-torrents-dir");
-        if dir.is_dir() {
-            let _ = std::fs::remove_dir(dir.clone());
+fn write_pid_file() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let result = xdg::BaseDirectories::new()
+            .place_runtime_file("mirage.pid")
+            .and_then(|path| {
+                std::fs::write(&path, std::process::id().to_string())?;
+                Ok(path)
+            });
+        match result {
+            Ok(path) => Some(path),
+            Err(e) => {
+                warn!("Cannot write the PID file: {e}");
+                None
+            }
         }
-        directory::prepare_torrent_folder(dir.clone()).await;
-        assert!(dir.is_dir());
-        directory::prepare_torrent_folder(dir).await;
     }
+    #[cfg(not(unix))]
+    None
 }

@@ -1,6 +1,8 @@
 target/
 *.torrent
 /torrents/*.torrent
+# test fixtures are committed
+!/tests/fixtures/*.torrent
 .env
 .env.local
 .claude/

@@ -1,31 +1,19 @@
-//! Generic overlay system for the super-shell dashboard.
-//!
-//! An overlay replaces the per-view body for one frame. The active overlay is
-//! resolved in `render_once` (from the process-global atomics below) and passed
-//! into `build_frame` as a plain enum value - `build_frame` stays pure and only
-//! *renders* the resolved state, never reads atomics itself.
-//!
-//! Currently defined overlays:
-//! - `None`          - normal view body
-//! - `Help`          - the `?` help card (migrated from the old `help_open()` bool)
-//! - `Palette`       - the command palette (F3.1; INFRA-C wires its keys)
-//! - `Detail`        - per-torrent info + wire sub-view (F3.2)
-//! - `ConfirmRemove` - y/Esc guard before a destructive torrent removal
+//! Overlays: cards drawn over the current tab's body (help, a torrent's
+//! detail, the remove confirmation, the plausibility linter). The key thread
+//! opens and closes them through the atomics below; `render_once` reads their
+//! state once per frame into the `Frame`, so rendering never touches them.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Which overlay (if any) is currently open. Resolved in `render_once`, passed
-/// to `build_frame` as a `Overlay` value - never read inside `build_frame`.
+/// Which overlay (if any) is open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Overlay {
     None,
     Help,
-    Palette,
-    /// Detail card for a specific torrent (identified by a compact 20-byte
-    /// info-hash stored separately in `DETAIL_HASH`).
+    /// The detail card of one torrent (`DETAIL_HASH`), info or wire view.
     Detail,
-    /// Confirmation prompt before a destructive remove. The target hashes are
-    /// held in `CONFIRM_TARGETS`; `y`/Enter commits, `Esc`/`n` cancels.
+    /// Confirmation before removing torrents (`CONFIRM_TARGETS`).
     ConfirmRemove,
     /// Plausibility linter: a read-only card flagging settings a private tracker
     /// might find implausible (ratio climbing too fast, speed above a believable
@@ -33,40 +21,24 @@ pub enum Overlay {
     Plausibility,
 }
 
-// --- process-global overlay state (one atomic per overlay type) ---------------
-
-/// Help overlay open?
 static HELP: AtomicBool = AtomicBool::new(false);
-/// Palette overlay open?
-static PALETTE: AtomicBool = AtomicBool::new(false);
-/// Detail overlay open?
 static DETAIL: AtomicBool = AtomicBool::new(false);
-/// Plausibility linter overlay open?
+/// The detail card shows the last announce exchange instead of the facts.
+static DETAIL_WIRE: AtomicBool = AtomicBool::new(false);
+static DETAIL_HASH: Mutex<Option<[u8; 20]>> = Mutex::new(None);
 static PLAUSIBILITY: AtomicBool = AtomicBool::new(false);
-/// Sub-tab index inside the Detail overlay (0=info, 1=wire).
-pub static DETAIL_SUB: AtomicU8 = AtomicU8::new(0);
-
-// DETAIL_HASH: the info-hash of the torrent whose detail card is open.
-// A Mutex<Option<[u8;20]>> - same pattern as ROWS in view.rs.
-use std::sync::Mutex;
-pub static DETAIL_HASH: Mutex<Option<[u8; 20]>> = Mutex::new(None);
-
-/// ConfirmRemove overlay open?
 static CONFIRM_REMOVE: AtomicBool = AtomicBool::new(false);
 /// The hashes a pending remove will act on, captured at the moment `x` was
 /// pressed so a list change between prompt and confirm never retargets it.
 static CONFIRM_TARGETS: Mutex<Vec<[u8; 20]>> = Mutex::new(Vec::new());
 
-/// Resolve the active overlay for this frame. Priority: ConfirmRemove > Help >
-/// Palette > Detail. The confirmation wins so a destructive prompt is never
-/// hidden behind another overlay. Called once per tick from `render_once`.
+/// The open overlay. The confirmation wins, so a destructive prompt is never
+/// hidden behind another card.
 pub fn active() -> Overlay {
     if CONFIRM_REMOVE.load(Ordering::Relaxed) {
         Overlay::ConfirmRemove
     } else if HELP.load(Ordering::Relaxed) {
         Overlay::Help
-    } else if PALETTE.load(Ordering::Relaxed) {
-        Overlay::Palette
     } else if PLAUSIBILITY.load(Ordering::Relaxed) {
         Overlay::Plausibility
     } else if DETAIL.load(Ordering::Relaxed) {
@@ -94,59 +66,6 @@ pub fn toggle_plausibility() {
     PLAUSIBILITY.fetch_xor(true, Ordering::Relaxed);
 }
 
-// --- Palette -----------------------------------------------------------------
-
-pub fn palette_open() -> bool {
-    PALETTE.load(Ordering::Relaxed)
-}
-pub fn open_palette() {
-    PALETTE.store(true, Ordering::Relaxed);
-}
-pub fn close_palette() {
-    PALETTE.store(false, Ordering::Relaxed);
-    // Clear the search buffer on close.
-    if let Ok(mut g) = PALETTE_BUF.lock() {
-        g.clear();
-    }
-    PALETTE_SEL.store(0, Ordering::Relaxed);
-}
-
-// --- INFRA-C: palette capture buffer -----------------------------------------
-
-/// The user's in-progress search query inside the palette overlay.
-pub static PALETTE_BUF: Mutex<String> = Mutex::new(String::new());
-/// Selected item index within the filtered palette list.
-pub static PALETTE_SEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Type a character into the palette buffer.
-pub fn palette_push(ch: char) {
-    if let Ok(mut g) = PALETTE_BUF.lock() {
-        g.push(ch);
-    }
-    PALETTE_SEL.store(0, Ordering::Relaxed);
-}
-/// Backspace in the palette buffer.
-pub fn palette_pop() {
-    if let Ok(mut g) = PALETTE_BUF.lock() {
-        g.pop();
-    }
-    PALETTE_SEL.store(0, Ordering::Relaxed);
-}
-/// Copy the current palette buffer (for rendering).
-pub fn palette_query() -> String {
-    PALETTE_BUF.lock().map(|g| g.clone()).unwrap_or_default()
-}
-/// Bump the palette selection by delta within [0, max).
-pub fn palette_bump_sel(delta: i32, max: usize) {
-    if max == 0 {
-        PALETTE_SEL.store(0, Ordering::Relaxed);
-        return;
-    }
-    let cur = PALETTE_SEL.load(Ordering::Relaxed) as i32;
-    let next = (cur + delta).rem_euclid(max as i32) as usize;
-    PALETTE_SEL.store(next, Ordering::Relaxed);
-}
-
 // --- Detail ------------------------------------------------------------------
 
 pub fn detail_open() -> bool {
@@ -156,7 +75,7 @@ pub fn open_detail(hash: [u8; 20]) {
     if let Ok(mut g) = DETAIL_HASH.lock() {
         *g = Some(hash);
     }
-    DETAIL_SUB.store(0, Ordering::Relaxed);
+    DETAIL_WIRE.store(false, Ordering::Relaxed);
     DETAIL.store(true, Ordering::Relaxed);
 }
 pub fn close_detail() {
@@ -165,13 +84,16 @@ pub fn close_detail() {
         *g = None;
     }
 }
+/// The torrent whose card is open.
 pub fn detail_hash() -> Option<[u8; 20]> {
     *DETAIL_HASH.lock().ok()?
 }
-#[allow(dead_code)]
-pub fn cycle_detail_sub() {
-    let cur = DETAIL_SUB.load(Ordering::Relaxed);
-    DETAIL_SUB.store(if cur == 0 { 1 } else { 0 }, Ordering::Relaxed);
+/// Show the card's wire view (true) or its facts (false).
+pub fn show_wire(wire: bool) {
+    DETAIL_WIRE.store(wire, Ordering::Relaxed);
+}
+pub fn wire_shown() -> bool {
+    DETAIL_WIRE.load(Ordering::Relaxed)
 }
 
 // --- ConfirmRemove ------------------------------------------------------------
@@ -208,7 +130,7 @@ pub fn confirm_targets() -> Vec<[u8; 20]> {
         .unwrap_or_default()
 }
 
-// --- Milestone celebration (F1.3) --------------------------------------------
+// --- Milestone celebration ---------------------------------------------------
 // Ratio milestones (uploaded / total_length, stored as units of 0.5, so "2.0"
 // is stored as 4): 1.0, 1.5, 2.0, 3.0, 5.0, 10.0.
 // LAST_MILESTONE holds the highest milestone (×10) already celebrated, so each

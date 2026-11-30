@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/mangetoncompost/mirage)](https://github.com/mangetoncompost/mirage/releases/latest)
 [![Crates.io](https://img.shields.io/crates/v/mirage-tui)](https://crates.io/crates/mirage-tui)
 [![License](https://img.shields.io/github/license/mangetoncompost/mirage)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.87%2B-orange?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](https://github.com/mangetoncompost/mirage/releases/latest)
 
 ![Mirage dashboard demo](assets/demo.gif)
@@ -34,10 +34,16 @@ torrent file. The only network traffic it generates is tracker announces.
 - Optional swarm-proportional cap, so Mirage never declares near-line-speed to an
   almost empty swarm
 - HTTP (BEP-3) and UDP (BEP-15) trackers, every URL in the announce-list
+- Adding torrents is a drop: onto the dashboard window, onto the macOS app, into
+  the torrent folder, or on the command line (`mirage *.torrent`), even while
+  Mirage runs
 - Live 10-tab dashboard with a plausibility linter, command palette, and ratio
   graph
 - Atomic state persistence: download progress survives restarts
-- Single static binary, zero runtime dependencies, no peer connections
+- Robust by construction: no lock is ever held across network I/O, failing
+  trackers back off, one Mirage at a time, tested end to end
+- Light: one thread drives everything, a single static binary, no runtime
+  dependencies, no peer connections
 
 ## Disclaimer
 
@@ -52,17 +58,23 @@ accept no liability. Use at your own risk.
 
 ```
 cargo install mirage-tui          # or grab a binary from the releases page
-cp your.torrent ~/Downloads/Mirage/   # default torrent directory
-mirage
+mirage ~/Downloads/*.torrent      # copies them into the torrent folder, then starts
 ```
 
-Mirage loads every `.torrent` from its torrent directory. The default is
-`~/Downloads/Mirage` (an absolute path, so it is the same folder however you
-launch Mirage: terminal, Launchpad, or the macOS app). It picks a client to
-emulate (`auto` detects your local Transmission) and opens the live dashboard.
-The dashboard prints the exact directory on first run when it is empty, so you
-always know where to drop files. No config file is required; see
-[Configuration](#configuration) to set a different `torrent_dir`.
+Mirage announces every `.torrent` in its torrent folder, `~/Downloads/Mirage`
+by default (an absolute path, so it is the same folder however you launch
+Mirage: terminal, Launchpad, or the macOS app). It picks a client to emulate
+(`auto` detects your local Transmission) and opens the live dashboard. No
+config file is required; see [Configuration](#configuration) to set a
+different `torrent_dir`.
+
+To add torrents later, any of these works, with Mirage running or not:
+
+- drop `.torrent` files onto the dashboard window (the terminal pastes their
+  paths, Mirage copies them into the folder);
+- drop them onto the Mirage app icon, or open them with Mirage from Finder;
+- copy them into the torrent folder;
+- run `mirage file.torrent` again: the running Mirage picks them up.
 
 ## How it works
 
@@ -85,16 +97,18 @@ profile specifies a refresh interval.
 
 Declaring upload on a file that was never downloaded is the most common ratio
 cheating tell. Mirage prevents this by modeling a realistic leech phase. Each
-torrent starts in a `Downloading` state. A simulated download rate (drawn
-randomly from `[min_download_rate, max_download_rate]` at startup) is applied in
-the scheduler's download tick, which fires approximately every 45 seconds. The
-torrent declares `downloaded` and `left` values that grow toward `length`. Once
-the simulated download completes, a `completed` event is sent and the torrent
-transitions to the `Seeding` state, after which upload can be declared.
+torrent starts in a `Downloading` state. Once a tracker has accepted the
+`started` announce (before that, a real client has no peers to download
+from), a simulated download rate drawn from
+`[min_download_rate, max_download_rate]` advances it. Regular announces, at the
+tracker's interval, declare `downloaded` and `left` values that grow toward
+`length`. When the simulated download completes, a `completed` event is sent
+right away (or as soon as the tracker's `min interval` allows) and the torrent
+seeds, after which upload can be declared.
 
-Download progress is persisted to disk after every scheduler tick (see State
-persistence below), so a restart resumes from the last saved position rather
-than re-downloading from scratch, which would itself be detectable.
+Download progress is saved at least every minute (see State persistence
+below), so a restart resumes from the last saved position rather than
+re-downloading from scratch, which would itself be detectable.
 
 ### Upload speed curve
 
@@ -128,28 +142,34 @@ Upload is declared to zero (and `can_upload()` returns false) if:
 ### Tracker announces
 
 Mirage supports both HTTP (BEP-3) and UDP (BEP-15) trackers. All URLs from a
-torrent's announce-list are contacted. Before the per-URL loop begins, the
-upload delta is computed once from the speed curve integral, so every tracker in
-the list receives the same declared upload window rather than each one getting a
-progressively smaller window as `last_announce` is reset on each success.
+torrent's announce-list are contacted. One announce round declares the same
+upload window to every tracker of the torrent, computed once from the speed
+curve integral, and credits it once when at least one tracker accepts it.
 
-The scheduler runs a single loop that:
+A round freezes what it declares under the torrent's lock, talks to the
+trackers with no lock held, then applies the answers under the lock. The
+dashboard, the state file and the stats file therefore never wait on the
+network, and two rounds of the same torrent never overlap, so no window is
+ever declared twice.
 
-1. Snapshots the list of torrent handles under a short read lock, then drops it.
-2. For each torrent, acquires the torrent's own mutex and decides whether to
-   announce (based on elapsed time vs interval, or download tick cadence).
-3. Calls `announce()`, which fires HTTP and UDP announces in sequence.
-4. Writes the JSON stats file and persists download state.
-5. Sleeps until the soonest next announce, with jitter.
+The scheduler is a single loop that walks the torrents, advances their
+simulated downloads, starts each round that is due in its own task (so a slow
+tracker never delays another torrent, with at most 8 rounds talking to
+trackers at once), saves the state, and sleeps until the next thing to do. A
+new torrent or a forced announce wakes it at once.
 
-The outer `TORRENTS` lock is never held during network I/O. This ensures that
-adding or removing a torrent (which takes a write lock) is never blocked by an
-in-flight announce.
+- Every torrent announces `started` first, retried until a tracker accepts it.
+- A tracker's `interval` sets the cadence (30 minutes when it sends none) and
+  its `min interval` is never undercut. Counts and intervals from several
+  trackers are merged: the most leechers seen, the longest interval.
+- A failed round is retried after 1 minute, then 2, 4, 8... up to an hour,
+  instead of hammering a dead tracker.
+- UDP announces resend a lost packet once (BEP-15) and ignore datagrams that
+  are not the tracker's answer.
 
-On startup, `announce(Started)` is sent for all loaded torrents. On clean exit
-(Ctrl+C, `q` key, SIGTERM, or closing the macOS Terminal window), `announce(Stopped)`
-is sent for all torrents with an 8-second timeout, then download state is saved
-and the process exits.
+On clean exit (Ctrl+C, `q` key, SIGTERM, or closing the macOS Terminal window),
+`stopped` is announced for every torrent at once, within 8 seconds, then the
+download state is saved and the process exits.
 
 
 ## Installation
@@ -198,6 +218,8 @@ chmod +x mirage-linux-x86_64
 
 On macOS, unzip `Mirage.app.zip` and move `Mirage.app` to `/Applications`. It
 opens the live dashboard in a Terminal.app window sized to 92x28 columns.
+Drop `.torrent` files onto its icon (or choose Open With > Mirage in Finder) to
+add them; Mirage is offered for torrents without becoming their default app.
 
 ### Build from source
 
@@ -226,8 +248,11 @@ On first run, Mirage looks for a config file at the XDG config path:
 ~/.config/Mirage/config.toml
 ```
 
-If the file does not exist, Mirage uses defaults. All fields are optional; any
-omitted field uses its default value.
+(`%APPDATA%\Mirage\config.toml` on Windows.) If the file does not exist,
+Mirage uses defaults. All fields are optional; any omitted field uses its
+default value. A value of the wrong type, or a key Mirage does not know (a typo
+such as `torrent-dir`), is reported in the dashboard's feed and in the logs,
+and the other keys still apply.
 
 ```toml
 # Client to emulate.
@@ -288,7 +313,26 @@ mirage --config /path/to/config.toml
 ```
 
 The `s` key in the dashboard's Config tab saves the current in-memory config
-(including live Speeds edits) back to the XDG config file.
+(including live Speeds edits) back to the config file in use: the one given
+with `-c`, else the default location.
+
+### Command line
+
+```
+mirage [OPTIONS] [FILE.torrent ...]
+
+  FILE.torrent ...    Copy these torrents into the torrent folder first. If
+                      Mirage is already running, it picks them up.
+  -c, --config PATH   Use this config file
+      --add           Copy the torrents into the folder, then exit
+  -h, --help          Show this help
+  -V, --version       Show the version
+```
+
+Only one Mirage runs at a time: two would announce the same torrents under two
+peer ids and overwrite each other's state. A second launch with torrent files
+hands them to the running one and exits; without files, it exits with an
+error.
 
 ### Environment variables
 
@@ -300,7 +344,8 @@ MIRAGE_NO_UI=1 mirage
 ```
 
 `RUST_LOG` controls the log level in non-TUI mode. Valid values are `error`,
-`warn`, `info`, `debug`, `trace`. Default is `trace`.
+`warn`, `info`, `debug`, `trace`. Default is `info`. Logs never contain a
+tracker's full URL (private trackers put the passkey in it), only its origin.
 
 ```
 RUST_LOG=info mirage
@@ -312,26 +357,31 @@ effect and log output does not corrupt the alternate screen.
 
 ## Torrent management
 
-Place `.torrent` files in `torrent_dir` (default `~/Downloads/Mirage`). Mirage
-scans that directory at startup and loads every `.torrent` it finds. Torrents
-with no supported tracker URL are skipped.
+The torrent folder (`torrent_dir`, default `~/Downloads/Mirage`) is the source
+of truth: every `.torrent` in it is announced, and a torrent whose file leaves
+it (deleted, moved, sent to the Trash) is announced stopped and unloaded.
+Torrents with no supported tracker URL are reported and skipped.
 
-When the directory is empty, the dashboard still opens and shows an onboarding
-hint pointing at the watch directory; drop a `.torrent` in and the file watcher
-loads it without a restart. In non-interactive mode (piped output or
-`MIRAGE_NO_UI`), Mirage prints where it looked and exits instead.
+Mirage reads the folder every two seconds rather than relying on file system
+events. A directory listing every two seconds costs nothing, and it cannot miss
+what event APIs miss or coalesce: a file moved to the Trash (a rename, not a
+deletion), a copy still being written when its creation is reported, a network
+share, an editor's save-by-rename. A file that does not parse is retried once
+it changes, so a half-copied file loads as soon as the copy completes, and a
+broken one is reported once. An unreadable folder (an unmounted share) stops
+nothing.
 
-The filesystem watcher monitors the directory while Mirage is running. Dropping
-a new `.torrent` file into the directory triggers a `Started` announce and adds
-the torrent to the live dashboard within about 500 ms. Deleting or moving a file
-out of the directory triggers a `Stopped` announce and removes the torrent.
+When the folder is empty, Mirage keeps running and waits for torrents; the
+dashboard shows where to drop them.
 
-The watcher also handles atomic-rename additions (rsync default, Transmission
-temp-file writes) which arrive as `Modify(Name(To))` events rather than
-`Create` events.
+Files dropped onto the dashboard, onto the macOS app or named on the command
+line are checked (a file that is not a torrent is refused), then copied into
+the folder under a temporary name and renamed, so the scan never sees half a
+file. An existing file is never overwritten: a different torrent with the same
+file name gets a numbered copy (`name (2).torrent`).
 
-Duplicate torrents (same info-hash) are ignored silently and a note appears in
-the dashboard feed.
+Duplicate torrents (same info-hash) are loaded once and a note appears in the
+dashboard feed; if the file that loaded it goes, the duplicate takes over.
 
 
 ## Live dashboard
@@ -342,8 +392,10 @@ approximately 2.5 times per second. The dashboard is composed of ten tabs
 navigated by number keys 1-9 and 0 (the ratio graph), the Left/Right arrow
 keys, or `h`/`l`.
 
-The dashboard captures key input in raw mode. Bracketed paste is disabled so
-pasting text into the window does not trigger accidental commands.
+The dashboard captures key input in raw mode with bracketed paste on: a paste
+arrives whole instead of as a stream of keys that would fire commands. A
+terminal turns files dropped on its window into a pasted list of paths, so
+dropping `.torrent` files onto the dashboard adds them.
 
 SIGWINCH (window resize) triggers an immediate repaint. SIGCONT (resume after
 Ctrl+Z suspend) re-enters the alternate screen and raw mode that the shell may
@@ -373,9 +425,9 @@ sorted by upload. Press `g` again to return to the per-torrent view.
 Up/Down to move between the six settings rows and +/- to double or halve values.
 numwant steps by 10.
 
-**5 cli** - Client identity: name, peer_id, User-Agent, and key. Shows the exact
-`GET /announce?...` query the tracker receives. The `k` key regenerates the
-client (new key, new peer_id).
+**5 cli** - Client identity: name, peer_id, User-Agent, and key. Shows the
+`GET /announce?...` query exactly as sent (torrent-specific values shown as
+`…`). The `k` key regenerates the client (new key, new peer_id).
 
 **6 sch** - Seed mode and global pause state.
 
@@ -439,9 +491,8 @@ Force-announce (`f`) works on both seeding and downloading torrents. It resets
 `last_announce` far enough back that the scheduler's download-tick gate fires on
 the next wake.
 
-When a torrent is mid-announce, its row displays `(announcing...)` and its
-info-hash is zeroed out. Pressing `f` or `x` on that row produces a feed
-message rather than a silent no-op.
+Rows stay complete and selectable while their torrent announces: the
+dashboard never waits on the network.
 
 
 ## State persistence
@@ -459,20 +510,26 @@ or, if the XDG state directory is not available:
 <torrent_dir>/.mirage_state.json
 ```
 
-The write is atomic: a temp file is written and fsynced, then renamed over the
-target. Mirage reads this file at startup and applies matching entries to loaded
-torrents, so a torrent that was 40% downloaded at last run continues from 40%
-rather than restarting.
+The write is atomic: a temp file is written and flushed to disk, then renamed
+over the target, and it only happens when something changed. Mirage reads this
+file at startup and applies matching entries to loaded torrents, so a torrent
+that was 40% downloaded at last run continues from 40% rather than restarting.
 
-A missing or corrupt state file is handled silently; all torrents restart their
-download phase from zero.
+The file keeps every torrent seen, so a torrent whose file is removed and later
+put back resumes too. Removing a torrent from the dashboard (`x`) forgets it. A
+corrupt state file is set aside as `state.json.corrupt` (reported in the feed)
+and downloads restart from zero.
+
+The single-instance lock (`mirage.lock`) lives in the same directory. The
+operating system releases it when Mirage exits, however it exits.
 
 
 ## JSON stats output
 
-If `output_stats` is configured, Mirage writes a JSON file after each scheduler
-tick (approximately every announce interval). The file contains a snapshot of
-all active torrents:
+If `output_stats` is configured, Mirage rewrites a JSON file whenever the
+session changes (in practice after each announce). The file contains a
+snapshot of all active torrents. Tracker URLs are cut to their origin: private
+trackers put the passkey in the URL, and this file is meant to be served.
 
 ```json
 {
@@ -490,15 +547,15 @@ all active torrents:
       "downloaded": 3145728000,
       "left": 0,
       "state": "seeding",
-      "urls": ["https://tracker.example.com/announce"]
+      "urls": ["https://tracker.example.com"]
     }
   ],
   "total_uploaded": 10737418240
 }
 ```
 
-The file is written atomically (temp + rename). A write failure is reported in
-the dashboard feed.
+The file is written atomically (temp + rename). A write failure is reported
+once in the dashboard feed.
 
 
 ## Building from source
@@ -509,49 +566,73 @@ cargo build --release # release build, required for scripts/make_app.sh
 cargo test            # run the test suite
 ```
 
-The test suite covers bencode parsing, torrent parsing from real .torrent files,
-the speed curve and integration, download phase state transitions, config
-loading, and the event ring.
+The test suite has three layers:
+
+- Unit tests in each module: bencode and torrent parsing (including every
+  truncation of a real file), the speed curve against a numeric integral,
+  announce rounds (one credit per round, backoff, merged counts), HTTP response
+  shapes, UDP packets and a BEP-15 exchange with packet loss against a local
+  tracker, the folder scan (half-copied files, duplicates, the Trash),
+  imports, config parsing, state persistence, the command line and dropped
+  paths.
+- Render tests: every tab under every overlay, at five window sizes and on
+  four kinds of terminal (colour or not, UTF-8 or ASCII), must fill the window
+  exactly, so no layout can push the frame off screen.
+  `MIRAGE_DUMP_DIR=/tmp/views cargo test dump_views -- --ignored` writes them
+  all as text, to review a layout by eye.
+- End-to-end tests (`tests/e2e.rs`): the real binary, in a throwaway home,
+  against a tracker on loopback: `started` then `stopped` with a stable key and
+  peer id, no passkey in the logs or the stats file, a second launch handing its
+  torrents over, the folder watched both ways.
+
+The test torrents in `tests/fixtures/` are named `TorrentDeTestPourMirage`;
+their info hashes were computed with Python's `hashlib`, independently of
+Mirage's parser.
 
 
 ## Project structure
 
 ```
 src/
-  main.rs              Process entry point, global state, shutdown coordination
-  config.rs            Config struct, TOML loading, client initialisation
-  torrent.rs           Torrent struct, speed curve, download phase, bencode parser
-  bencode.rs           Bencode decoder and encoder
-  state.rs             Download phase persistence (atomic JSON write)
-  engine.rs            Dashboard command handler (ForceAnnounce, Remove, SaveConfig, ReinitClient)
+  main.rs              Entry point: startup, shutdown, logs
+  cli.rs               Command line parsing
+  config.rs            Config file (table-driven, every problem reported), emulated client
+  registry.rs          The loaded torrents: short state locks, one announce round at a time
+  torrent.rs           Torrent model and parser, speed curve, download phase
+  bencode.rs           Bencode decoder
+  directory.rs         The torrent folder: two-second scan, imports
+  state.rs             Download phase persistence, single-instance lock
+  engine.rs            Dashboard commands (import, remove, force, save, export)
   control.rs           Global pause flag and command channel
-  watcher.rs           Filesystem watcher for dynamic torrent add/remove
-  directory.rs         Startup torrent folder scan
-  transmission.rs      Transmission version auto-detection (Info.plist / binary)
-  json_output.rs       Session stats JSON file writer
-  utils.rs             Byte formatting, percent-encoding, SHA1
+  transmission.rs      Transmission version auto-detection (Info.plist)
+  json_output.rs       Session document: stats file and export
+  utils.rs             Formatting, percent-encoding, JSON strings, URL redaction, atomic writes
   announcer/
-    mod.rs             Module root
-    scheduler.rs       Main announce loop, download tick, sleep cadence
-    tracker.rs         HTTP announce, bencode response parsing, URL builder
-    udp.rs             UDP tracker announce (BEP-15)
+    mod.rs             Announce rounds: prepare, send, apply; backoff, warm-up, re-check
+    scheduler.rs       The announce clock
+    http.rs            HTTP(S) announces and response parsing
+    udp.rs             UDP announces (BEP-15)
   ui/
     mod.rs             TUI entry point, render loop, SIGWINCH/SIGCONT handling
     draw.rs            Terminal I/O: alternate screen, raw mode, paint, OSC-52 clipboard
     render.rs          Frame builder: all ten tab views, overlays, ANSI output
     overlay.rs         Help, command palette, detail card, confirm-remove state
-    snapshot.rs        Lock-safe state snapshots for the renderer
+    snapshot.rs        State snapshots for the renderer
     history.rs         Time-series ring buffer for the ratio graph and speed meter
     events.rs          In-process event ring buffer
-    view.rs            Tab and row selection atomics
+    view.rs            Tab and row selection
+    paste.rs           Files dropped on the window (pasted paths)
     notify.rs          Ratio-milestone desktop notifications (OSC 9 / osascript / notify-send)
     keys.rs            Blocking key reader (OS thread)
 scripts/
-  make_app.sh          macOS .app bundle builder
+  make_app.sh          macOS .app bundle builder (AppleScript droplet)
+  make_icon.sh         Renders the app icon (PNG, ICNS) from its SVG source
 assets/
-  Mirage.png           App icon source
+  icon.svg             App icon source (vector)
+  Mirage.png, .icns    App icon, rendered by scripts/make_icon.sh
 tests/
-  *.torrent            Real .torrent files used by the test suite
+  e2e.rs               End-to-end tests against a local tracker
+  fixtures/            TorrentDeTestPourMirage test torrents
 ```
 
 ## Star history
